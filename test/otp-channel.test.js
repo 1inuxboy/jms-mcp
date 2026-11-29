@@ -197,17 +197,19 @@ test('MCP 跨客户端适配：Elicitation 原生表单、Codex 瞬时拒绝降�
   assert.match(elicitMessages[0], /web-1 \/ ops/);
   assert.match(elicitMessages[1], /^⚠️ 动态码不正确/);
 
-  // 3. Codex CLI 瞬时 auto-decline（<300ms）→ 优雅降级为聊天 Challenge，不取消 challenge
+  // 3. Codex / Antigravity CLI 瞬时自动 decline 或 cancel（<500ms）→ 优雅降级为聊天 Challenge，不取消 challenge
   let cancelled = 0;
-  let clock = 1000;
-  const srvCodex = {
-    server: {
-      getClientCapabilities: () => ({ elicitation: { form: {} } }),
-      elicitInput: async () => { clock += 15; return { action: 'decline' }; },
-    },
-  };
-  const rCodex = await tryElicitOtp(srvCodex, { cancelOtp: async () => { cancelled++; } }, makeChallenge(), { now: () => clock });
-  assert.equal(rCodex.outcome, 'fallback');
+  for (const autoAction of ['decline', 'cancel']) {
+    let clock = 1000;
+    const srvAuto = {
+      server: {
+        getClientCapabilities: () => ({ elicitation: { form: {} } }),
+        elicitInput: async () => { clock += 15; return { action: autoAction }; },
+      },
+    };
+    const rAuto = await tryElicitOtp(srvAuto, { cancelOtp: async () => { cancelled++; } }, makeChallenge(), { now: () => clock });
+    assert.equal(rAuto.outcome, 'fallback');
+  }
   assert.equal(cancelled, 0);
 
   // 4. 客户端 elicitInput 抛错 → 优雅降级为聊天 Challenge
@@ -220,14 +222,15 @@ test('MCP 跨客户端适配：Elicitation 原生表单、Codex 瞬时拒绝降�
   assert.equal((await tryElicitOtp(srvErr, { cancelOtp: async () => { cancelled++; } }, makeChallenge())).outcome, 'fallback');
   assert.equal(cancelled, 0);
 
-  // 5. 用户明确点击取消 → 销毁 challenge 并返回 cancelled
+  // 5. 真人耗时后明确点击取消（>=500ms）→ 销毁 challenge 并返回 cancelled
+  let humanClock = 1000;
   const srvCancel = {
     server: {
       getClientCapabilities: () => ({ elicitation: { form: {} } }),
-      elicitInput: async () => ({ action: 'cancel' }),
+      elicitInput: async () => { humanClock += 800; return { action: 'cancel' }; },
     },
   };
-  const rCancel = await tryElicitOtp(srvCancel, { cancelOtp: async () => { cancelled++; } }, makeChallenge());
+  const rCancel = await tryElicitOtp(srvCancel, { cancelOtp: async () => { cancelled++; } }, makeChallenge(), { now: () => humanClock });
   assert.equal(rCancel.outcome, 'cancelled');
   assert.equal(cancelled, 1);
 

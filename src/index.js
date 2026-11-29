@@ -11,7 +11,7 @@ import { DEFAULT_TIMEOUT_SEC, JmsService, MAX_TIMEOUT_SEC } from './service.js';
 import { LOGIN_BUDGET_MS, SessionPool } from './session.js';
 
 
-const AUTO_DECLINE_THRESHOLD_MS = 300;
+const AUTO_DECLINE_THRESHOLD_MS = 500;
 const OTP_CODE_RE = /^[0-9]{6,8}$/;
 
 function text(obj) {
@@ -70,7 +70,8 @@ export async function tryElicitOtp(server, backend, challenge, { now = Date.now,
       return { outcome: 'fallback' };
     }
     const elapsed = now() - t0;
-    if (res?.action === 'decline' && elapsed < autoDeclineMs) {
+    if (res?.action !== 'accept' && elapsed < autoDeclineMs) {
+      if (process.env.JMS_MCP_DEBUG) process.stderr.write(`[jms-mcp] elicitation 瞬时返回 ${res?.action}（${elapsed}ms），退回聊天 Challenge\n`);
       return { outcome: 'fallback' };
     }
     if (res?.action !== 'accept') {
