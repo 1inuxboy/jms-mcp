@@ -37,7 +37,7 @@ export class FakeApi {
     this.tokens = [];
     this.unauthorizedDone = false;
   }
-  async login(user, password, getOtp) {
+  async startMfaLogin(user, password) {
     this.logins++;
     this.lastLogin = { user, passwordLength: password.length };
     this.passwordsSeen = [...(this.passwordsSeen ?? []), password];
@@ -45,14 +45,30 @@ export class FakeApi {
       const remaining = this.behavior.remaining ?? 6;
       throw new JmsApiError(`用户名或密码错误: incorrect, You have ${remaining} more attempt(s)`, { code: 'password_failed', status: 400, remaining });
     }
+    if (this.behavior.skipMfa) {
+      return { mfaRequired: false, token: `bearer-${this.logins}`, expiresAt: this.behavior.loginExpiresAt ?? null };
+    }
+    return { mfaRequired: true, jar: new Map([['sessionid', `s-${this.logins}`]]), challengeUrl: '/api/v1/authentication/mfa/challenge/' };
+  }
+  async completeMfaLogin(_user, _password, _state, code) {
+    if (code === '123456') {
+      return { token: `bearer-${this.logins}`, expiresAt: this.behavior.loginExpiresAt ?? null };
+    }
+    throw new JmsApiError('MFA 验证失败: 动态码错误', { code: 'mfa_failed', status: 400 });
+  }
+  async login(user, password, getOtp) {
+    const started = await this.startMfaLogin(user, password);
+    if (!started.mfaRequired) return { token: started.token, expiresAt: started.expiresAt };
     let error = null;
     for (let attempt = 1; ; attempt++) {
       const code = await getOtp({ attempt, error });
-      if (code === '123456') break;
-      if (attempt >= 3) throw new JmsApiError('MFA 验证失败: 动态码错误', { code: 'mfa_failed', status: 400 });
-      error = '动态码不正确（动态码错误）。请等待验证器刷新出新的动态码后再输入。';
+      try {
+        return await this.completeMfaLogin(user, password, started, code);
+      } catch (err) {
+        if (attempt >= 3) throw err;
+        error = '动态码不正确（动态码错误）。请等待验证器刷新出新的动态码后再输入。';
+      }
     }
-    return { token: `bearer-${this.logins}`, expiresAt: this.behavior.loginExpiresAt ?? null };
   }
   async findAssetId(_token, name) {
     this.assetLookups++;
@@ -168,6 +184,7 @@ export function makePool(behavior = {}, extra = {}, rawConfig = RAW) {
     },
     showError: async (o) => { shown.errors.push(o); },
     notify: async (o) => { shown.notices.push(o); },
+    secretStore: null,
     log: () => {},
     ...extra,
   });

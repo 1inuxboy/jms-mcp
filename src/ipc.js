@@ -9,6 +9,7 @@ import { homedir, userInfo } from 'node:os';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { authIdentityOf, configPath as defaultConfigPath, loadConfigSnapshot } from './config.js';
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = join(SRC_DIR, 'cli.js');
@@ -57,10 +58,10 @@ function readToken(dir) {
  * 代码与配置的指纹：MCP 进程发现 broker 指纹不同（升级了代码或改了配置）时，
  * 若 broker 上没有活动连接就让它退出并换新的。
  */
-export function buildId(configPath) {
+export function buildId(configPath, configSource) {
   const h = createHash('sha256');
   for (const f of readdirSync(SRC_DIR).filter((n) => n.endsWith('.js')).sort()) h.update(f).update(readFileSync(join(SRC_DIR, f)));
-  try { h.update(readFileSync(configPath)); } catch { h.update('no-config'); }
+  try { h.update(configSource ?? readFileSync(configPath)); } catch { h.update('no-config'); }
   return h.digest('hex').slice(0, 16);
 }
 
@@ -80,7 +81,7 @@ export function lineReader(onMessage) {
 }
 
 /** 发一个请求，等一个响应。连接失败时 error.code 为 ENOENT/ECONNREFUSED 等。 */
-export function request(op, args = {}, { dir = runtimeDir(), timeoutMs = 30_000 } = {}) {
+export function request(op, args = {}, { dir = runtimeDir(), timeoutMs = 30_000, expectedBuildId, options } = {}) {
   return new Promise((resolve, reject) => {
     const sock = connect(endpoint(dir));
     let settled = false;
@@ -94,7 +95,7 @@ export function request(op, args = {}, { dir = runtimeDir(), timeoutMs = 30_000 
       if (msg.ok) done(resolve, msg.result);
       else done(reject, Object.assign(new Error(msg.error), { code: msg.code || 'EBROKER' }));
     }));
-    sock.on('connect', () => sock.write(JSON.stringify({ token: readToken(dir), op, args }) + '\n'));
+    sock.on('connect', () => sock.write(JSON.stringify({ token: readToken(dir), op, args, expectedBuildId, ...(options ? { options } : {}) }) + '\n'));
   });
 }
 
@@ -114,20 +115,42 @@ function spawnBroker(dir, env) {
 
 /**
  * 确保 broker 在跑且与当前代码/配置一致；返回 broker 的 hello 信息。
- * broker 指纹不一致且无活动连接时会被替换；有活动连接则继续用旧的（hello.stale=true）。
+ * broker 指纹不一致且无活动连接时会被替换；
+ * 若开启了 persistSession 且 JumpServer 入口与用户未变，无在途请求时也会保留持久化登录态并平滑换新；
+ * 其余有活动连接的情况继续用旧的（hello.stale=true）。
  */
-export async function ensureBroker({ dir = runtimeDir(), configPath, env = process.env, startTimeoutMs = 10_000 } = {}) {
+export async function ensureBroker({ dir = runtimeDir(), configPath = defaultConfigPath(), env = process.env, startTimeoutMs = 10_000, start = spawnBroker } = {}) {
   ensureRuntimeDir(dir);
-  const want = buildId(configPath);
+  const { config, source } = loadConfigSnapshot(configPath);
+  const want = buildId(configPath, source);
+  const identity = authIdentityOf(config);
+  const verifySnapshot = () => {
+    if (want !== buildId(configPath)) {
+      throw Object.assign(new Error('等待 broker 期间代码或配置已变化，请重新调用'), { code: 'ESTALE' });
+    }
+  };
   let spawned = false;
+  let replacing = false;
   const deadline = Date.now() + startTimeoutMs;
   for (;;) {
     if (Date.now() > deadline) throw new Error(`无法启动或替换 jms broker，详见 ${logPath(dir)}`);
     try {
       const hello = await request('hello', {}, { dir, timeoutMs: 3_000 });
+      verifySnapshot();
       if (hello.buildId === want) return hello;
-      if (hello.activeSessions > 0) return { ...hello, stale: true };
-      await request('shutdown', { ifIdle: true }, { dir, timeoutMs: 3_000 }).catch(() => {});
+      if (replacing && hello.authIdentity !== identity) return { ...hello, stale: true };
+      const active = hello.activeSessions > 0;
+      if (active && !(config.auth.persistSession && hello.canResumeSession && hello.authIdentity === identity)) {
+        return { ...hello, stale: true };
+      }
+      const guard = active ? { ifNotBusy: true } : { ifIdle: true };
+      try {
+        await request('shutdown', { ...guard, preserveSession: true }, { dir, timeoutMs: 3_000, expectedBuildId: hello.buildId });
+      } catch (e) {
+        if (e.code === 'EBUSY') return { ...hello, stale: true };
+        if (!isDown(e) && e.code !== 'ESTALE') throw e;
+      }
+      replacing = true;
       spawned = false;
       await sleep(300);
       continue;
@@ -136,7 +159,11 @@ export async function ensureBroker({ dir = runtimeDir(), configPath, env = proce
       if (e.code === 'EAUTH') { await sleep(200); continue; }
       if (!isDown(e) && e.code !== 'ETIMEDOUT') throw e;
     }
-    if (!spawned) { spawnBroker(dir, env); spawned = true; }
+    if (!spawned) {
+      verifySnapshot();
+      await start(dir, { ...env, JMS_MCP_RUNTIME_DIR: dir, JMS_MCP_CONFIG: configPath });
+      spawned = true;
+    }
     await sleep(200);
   }
 }

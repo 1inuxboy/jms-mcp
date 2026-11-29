@@ -83,6 +83,48 @@ export class JumpServerApi {
   }
 
   /**
+   * 登录第 1 阶段：提交用户名与密码。
+   * 返回 { mfaRequired: true, jar, challengeUrl } 或 { mfaRequired: false, token, expiresAt }。
+   */
+  async startMfaLogin(username, password) {
+    const jar = new Map();
+    const r = await this.#req('POST', AUTH_PATH, { body: { username, password }, jar });
+    if (!r.data?.token && respCode(r.data) === 'mfa_required') {
+      const info = r.data?.data ?? {};
+      if (info.choices && !info.choices.includes('otp')) {
+        throw new JmsApiError(`该账号的 MFA 方式（${info.choices.join(',')}）暂不支持，需要动态码（OTP）`, { code: 'mfa_unsupported' });
+      }
+      return { mfaRequired: true, jar, challengeUrl: info.url ?? MFA_CHALLENGE_PATH };
+    }
+    if (!r.data?.token) {
+      const code = respCode(r.data);
+      const what = code === 'password_failed' ? '用户名或密码错误' : '登录失败';
+      const msg = serverMessage(r);
+      throw new JmsApiError(`${what}: ${msg}`, { code, status: r.status, remaining: remainingAttempts(msg) });
+    }
+    return { mfaRequired: false, token: r.data.token, expiresAt: parseJmsDate(r.data.date_expired) };
+  }
+
+  /**
+   * 登录第 2 阶段：在既有 MFA 会话上提交 OTP 动态码，通过后再次认证换取 Bearer 令牌。
+   */
+  async completeMfaLogin(username, password, { jar, challengeUrl }, code) {
+    const ch = await this.#req('POST', challengeUrl ?? MFA_CHALLENGE_PATH, { body: { type: 'otp', code }, jar });
+    if (ch.status < 200 || ch.status >= 300) {
+      const msg = serverMessage(ch);
+      throw new JmsApiError(`MFA 验证失败: ${msg}`, { code: respCode(ch.data) ?? 'mfa_failed', status: ch.status });
+    }
+    const r = await this.#req('POST', AUTH_PATH, { body: { username, password }, jar });
+    if (!r.data?.token) {
+      const errCode = respCode(r.data);
+      const what = errCode === 'password_failed' ? '用户名或密码错误' : '登录失败';
+      const msg = serverMessage(r);
+      throw new JmsApiError(`${what}: ${msg}`, { code: errCode, status: r.status, remaining: remainingAttempts(msg) });
+    }
+    return { token: r.data.token, expiresAt: parseJmsDate(r.data.date_expired) };
+  }
+
+  /**
    * 密码 + OTP 登录，返回 { token, expiresAt }。getOtp 仅在服务端要求 MFA 时调用；
    * 动态码输错时（HTTP 400）最多重输 3 次，重输时 getOtp 会带上上一次的错误提示。
    * 密码经 JSON 序列化原样发送，特殊字符（引号、反斜杠、%、$、中文等）不做任何转义或裁剪。
@@ -91,33 +133,21 @@ export class JumpServerApi {
    * @param {(ctx: {attempt: number, error: string|null}) => Promise<string>} getOtp
    */
   async login(username, password, getOtp) {
-    const jar = new Map();
-    const body = { username, password };
-    let r = await this.#req('POST', AUTH_PATH, { body, jar });
-    if (!r.data?.token && respCode(r.data) === 'mfa_required') {
-      const info = r.data?.data ?? {};
-      if (info.choices && !info.choices.includes('otp')) {
-        throw new JmsApiError(`该账号的 MFA 方式（${info.choices.join(',')}）暂不支持，需要动态码（OTP）`, { code: 'mfa_unsupported' });
-      }
-      let error = null;
-      for (let attempt = 1; ; attempt++) {
-        const code = await getOtp({ attempt, error });
-        const ch = await this.#req('POST', info.url ?? MFA_CHALLENGE_PATH, { body: { type: 'otp', code }, jar });
-        if (ch.status >= 200 && ch.status < 300) break;
-        const msg = serverMessage(ch);
-        const err = new JmsApiError(`MFA 验证失败: ${msg}`, { code: respCode(ch.data) ?? 'mfa_failed', status: ch.status });
-        if (ch.status !== 400 || attempt >= MAX_OTP_ATTEMPTS) throw err;
+    const started = await this.startMfaLogin(username, password);
+    if (!started.mfaRequired) {
+      return { token: started.token, expiresAt: started.expiresAt };
+    }
+    let error = null;
+    for (let attempt = 1; ; attempt++) {
+      const code = await getOtp({ attempt, error });
+      try {
+        return await this.completeMfaLogin(username, password, started, code);
+      } catch (err) {
+        if (err.status !== 400 || !/^MFA 验证失败/.test(err.message) || attempt >= MAX_OTP_ATTEMPTS) throw err;
+        const msg = err.message.replace(/^MFA 验证失败:\s*/, '');
         error = `动态码不正确（${msg}）。请等待验证器刷新出新的动态码后再输入。`;
       }
-      r = await this.#req('POST', AUTH_PATH, { body, jar });
     }
-    if (!r.data?.token) {
-      const code = respCode(r.data);
-      const what = code === 'password_failed' ? '用户名或密码错误' : '登录失败';
-      const msg = serverMessage(r);
-      throw new JmsApiError(`${what}: ${msg}`, { code, status: r.status, remaining: remainingAttempts(msg) });
-    }
-    return { token: r.data.token, expiresAt: parseJmsDate(r.data.date_expired) };
   }
 
   /** 本人有权访问的资产里按名称找 id；找不到返回 null。 */

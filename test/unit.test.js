@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { normalizeConfig, resolveAccount } from '../src/config.js';
 import { parsePinentryOutput, parseOsascriptOutput, parsePinentryPassword, parseOsascriptPassword, headlessReason } from '../src/prompt.js';
 import { loginDescription, tokenUsername } from '../src/session.js';
+import { createMemorySecretStore } from '../src/secret-store.js';
 import { ASSET_ID, FP, RAW, makePool } from './helpers.js';
 
 // ---------- config ----------
@@ -45,6 +46,24 @@ test('配置校验：默认账号是特权账号报错', () => {
   const bad = structuredClone(RAW);
   bad.assets['web-1'].defaultAccount = 'admin';
   assert.throws(() => normalizeConfig(bad), /不能是特权账号/);
+});
+
+test('配置拒绝嵌套机密字段，允许同名资产与账号', () => {
+  const valid = structuredClone(RAW);
+  valid.assets.token = { accounts: ['password'] };
+  assert.deepEqual(normalizeConfig(valid).assets.token.accounts, ['password']);
+
+  for (const extra of [
+    { jumpserver: { password: 'private-value' } },
+    { assets: { sample: { accounts: ['ops'], token: 'private-value' } } },
+    { custom: [{ settings: { totpSecret: 'private-value' } }] },
+  ]) {
+    assert.throws(() => normalizeConfig({ ...valid, ...extra }), (error) => {
+      assert.match(error.message, /禁止存放/);
+      assert.doesNotMatch(error.message, /private-value/);
+      return true;
+    });
+  }
 });
 
 test('账号解析：默认非特权，特权需显式 + privileged', () => {
@@ -350,7 +369,7 @@ test('jms_logout 结束登录态并清空主机名核对记录，之后重新登
   const { pool, config, api, allExecs } = makePool();
   const svc = new JmsService(config, pool);
   await svc.exec({ asset: 'web-1', command: 'id' });
-  assert.deepEqual(svc.logout(), { closed: 1 });
+  assert.deepEqual(await svc.logout(), { closed: 1 });
   assert.equal(svc.list().activeSessions.length, 0);
   await svc.exec({ asset: 'web-1', command: 'id' });
   assert.equal(api.logins, 2);
@@ -647,4 +666,366 @@ test('登录期内新增授权账号：缓存未命中时自动重拉一次账�
   await assert.rejects(pool.run(config.assets['web-1'], 'admin', 'id', 1000), /没有授权给你的账号 admin/);
   assert.equal(calls, 3);
   pool.closeAll();
+});
+
+// ---------- P0：系统凭据库托管密码（仅 TOTP）与登录态持久化 ----------
+test('配置 auth 选项：默认 keychain-totp + persistSession=true，interactive 默认不持久化，禁止放机密', () => {
+  const def = normalizeConfig(RAW);
+  assert.deepEqual(def.auth, { mode: 'keychain-totp', persistSession: true, otpChannel: 'auto' });
+
+  const inter = structuredClone(RAW);
+  inter.auth = { mode: 'interactive' };
+  assert.deepEqual(normalizeConfig(inter).auth, { mode: 'interactive', persistSession: false, otpChannel: 'prompt' });
+
+  const interPersist = structuredClone(RAW);
+  interPersist.auth = { mode: 'interactive', persistSession: true };
+  assert.deepEqual(normalizeConfig(interPersist).auth, { mode: 'interactive', persistSession: true, otpChannel: 'prompt' });
+
+  const badMode = structuredClone(RAW);
+  badMode.auth = { mode: 'magic' };
+  assert.throws(() => normalizeConfig(badMode), /auth\.mode/);
+
+  const badPersist = structuredClone(RAW);
+  badPersist.auth = { persistSession: 'yes' };
+  assert.throws(() => normalizeConfig(badPersist), /persistSession/);
+
+  const withSecret = structuredClone(RAW);
+  withSecret.auth = { mode: 'keychain-totp', password: 'leak' };
+  assert.throws(() => normalizeConfig(withSecret), /禁止存放/);
+});
+
+test('keychain-totp：首次登录保存密码到系统凭据库，过期后再登仅弹 1 个 TOTP 窗口', async () => {
+  const { createMemorySecretStore } = await import('../src/secret-store.js');
+  const secretStore = createMemorySecretStore();
+  let now = 1_000_000;
+  const { pool, config, api, seen, passwords, prompts } = makePool({}, { secretStore, now: () => now });
+  const asset = config.assets['web-1'];
+
+  // 第一次：凭据库无密码，需输密码 + OTP，弹窗明确说明密码将加密保存
+  await pool.run(asset, 'ops', 'id', 1000);
+  assert.equal(passwords(), 1);
+  assert.equal(prompts(), 1);
+  assert.match(seen.password[0].detail, /加密保存到本机系统凭据库/);
+  assert.equal(pool.authStatus().savedPassword, true);
+
+  // 到期后再执行：直接用系统凭据库密码，只弹 1 个 TOTP 窗口，且带上触发上下文
+  now += config.ttlMs + 1;
+  await pool.run(asset, 'admin', 'id', 1000);
+  assert.equal(passwords(), 1);
+  assert.equal(prompts(), 2);
+  assert.equal(api.logins, 2);
+  assert.match(seen.otp[1].detail, /AI 助手请求在 web-1 上以 admin（特权账号） 执行命令/);
+  assert.match(seen.otp[1].detail, /已自动使用系统凭据库中的登录密码/);
+  assert.match(seen.otp[1].detail, /仅 1 步/);
+  pool.closeAll();
+});
+
+test('keychain-totp 防锁号熔断：已保存密码失效（改密）时立即清库并降级手输，成功后更新新密码', async () => {
+  const { createMemorySecretStore } = await import('../src/secret-store.js');
+  const secretStore = createMemorySecretStore();
+  const pwKey = { baseUrl: 'https://koko.test', user: 'alice', kind: 'password' };
+  await secretStore.set(pwKey, 'old-pw');
+
+  let now = 1_000_000;
+  const { pool, config, api, seen, passwords, prompts } = makePool(
+    { correctPassword: 'new-pw', password: 'new-pw', remaining: 6 },
+    { secretStore, now: () => now },
+  );
+  const asset = config.assets['web-1'];
+
+  await pool.run(asset, 'ops', 'id', 1000);
+  assert.deepEqual(api.passwordsSeen, ['old-pw', 'new-pw']);
+  assert.equal(passwords(), 1);
+  assert.equal(prompts(), 1);
+  assert.match(seen.password[0].description, /^⚠️ 系统凭据库中保存的密码已失效（可能已改密），已自动清除，还剩 6 次机会。请输入新密码。/);
+  assert.equal(await secretStore.get(pwKey), 'new-pw');
+
+  // 下次到期后使用已更新的新密码，仅弹 TOTP
+  now += config.ttlMs + 1;
+  await pool.run(asset, 'ops', 'id', 1000);
+  assert.equal(passwords(), 1);
+  assert.equal(prompts(), 2);
+  pool.closeAll();
+});
+
+test('keychain-totp 防锁号：已保存密码失效且剩余次数不足 3 次时，清库并立即停止不重输', async () => {
+  const { createMemorySecretStore } = await import('../src/secret-store.js');
+  const secretStore = createMemorySecretStore();
+  const pwKey = { baseUrl: 'https://koko.test', user: 'alice', kind: 'password' };
+  await secretStore.set(pwKey, 'old-pw');
+
+  const { pool, config, shown, passwords } = makePool(
+    { correctPassword: 'new-pw', remaining: 2 },
+    { secretStore },
+  );
+  await assert.rejects(pool.run(config.assets['web-1'], 'ops', 'id', 1000), /用户名或密码错误/);
+  assert.equal(passwords(), 0);
+  assert.equal(await secretStore.has(pwKey), false); // 旧密码已被清除
+  assert.equal(shown.errors.length, 1);
+  assert.match(shown.errors[0].message, /还剩 2 次机会/);
+});
+
+test('keychain-totp：仅取消或输错 OTP 时不清除已保存的密码', async () => {
+  const { createMemorySecretStore } = await import('../src/secret-store.js');
+  const secretStore = createMemorySecretStore();
+  const pwKey = { baseUrl: 'https://koko.test', user: 'alice', kind: 'password' };
+  await secretStore.set(pwKey, 'pw-secret-1');
+
+  const { pool, config, passwords } = makePool({ otp: null }, { secretStore });
+  await assert.rejects(pool.run(config.assets['web-1'], 'ops', 'id', 1000), /未输入 OTP/);
+  assert.equal(passwords(), 0);
+  assert.equal(await secretStore.get(pwKey), 'pw-secret-1');
+  assert.equal(await secretStore.has({ ...pwKey, kind: 'password-attempt' }), false);
+});
+
+test('persistSession：新 SessionPool（模拟重启或换新 broker）自动恢复未过期登录态，0 弹窗', async () => {
+  const { createMemorySecretStore } = await import('../src/secret-store.js');
+  const secretStore = createMemorySecretStore();
+  const now = 1_000_000;
+
+  const first = makePool({}, { secretStore, now: () => now });
+  await first.pool.run(first.config.assets['web-1'], 'ops', 'id', 1000);
+  assert.equal(first.api.logins, 1);
+  // 模拟进程退出（保留持久化登录态）
+  first.pool.closeAll('SIGINT', { clearPersisted: false });
+
+  // 模拟重启后的新实例
+  const second = makePool({}, { secretStore, now: () => now + 60_000 });
+  await second.pool.init();
+  assert.equal(second.pool.status().length, 1);
+  const r = await second.pool.run(second.config.assets['web-1'], 'ops', 'uptime', 1000);
+  assert.equal(r.exitCode, 0);
+  assert.equal(second.api.logins, 0);
+  assert.equal(second.passwords(), 0);
+  assert.equal(second.prompts(), 0);
+
+  // 手动注销会同步清除持久化登录态，但保留已托管的密码
+  second.pool.closeAll('手动注销');
+  await second.pool.clearPersistedSession();
+
+  const third = makePool({}, { secretStore, now: () => now + 120_000 });
+  await third.pool.init();
+  assert.equal(third.pool.status().length, 0);
+  assert.equal(third.pool.authStatus().savedPassword, true);
+  await third.pool.run(third.config.assets['web-1'], 'ops', 'id', 1000);
+  assert.equal(third.passwords(), 0); // 仍保留密码，仅需输一次 TOTP
+  assert.equal(third.prompts(), 1);
+  third.pool.closeAll();
+});
+
+test('persistSession：已恢复的登录态被服务端判 401 时，自动清掉旧持久化态并用已存密码仅弹 TOTP 重登', async () => {
+  const { createMemorySecretStore } = await import('../src/secret-store.js');
+  const secretStore = createMemorySecretStore();
+  const now = 1_000_000;
+
+  const first = makePool({}, { secretStore, now: () => now });
+  await first.pool.ensureLogin();
+  first.pool.closeAll('重启', { clearPersisted: false });
+
+  const second = makePool({ unauthorizedOnce: true }, { secretStore, now: () => now + 10_000 });
+  const r = await second.pool.run(second.config.assets['web-1'], 'ops', 'id', 1000);
+  assert.equal(r.exitCode, 0);
+  assert.equal(second.api.logins, 1);
+  assert.equal(second.passwords(), 0);
+  assert.equal(second.prompts(), 1);
+  second.pool.closeAll();
+});
+
+test('interactive 模式：绝不读取也不写入系统凭据库', async () => {
+  const { createMemorySecretStore } = await import('../src/secret-store.js');
+  const secretStore = createMemorySecretStore();
+  const raw = structuredClone(RAW);
+  raw.auth = { mode: 'interactive' };
+  const { pool, config, passwords, prompts } = makePool({}, { secretStore }, raw);
+  await pool.run(config.assets['web-1'], 'ops', 'id', 1000);
+  assert.equal(passwords(), 1);
+  assert.equal(prompts(), 1);
+  assert.equal(secretStore.size(), 0);
+  pool.closeAll();
+});
+
+const storedKey = (kind) => ({ baseUrl: 'https://koko.test', user: 'alice', kind });
+
+test('keychain-totp：首次和已托管密码登录都需要服务端进行本次 OTP 验证', async () => {
+  for (const saved of [false, true]) {
+    const store = createMemorySecretStore();
+    if (saved) await store.set(storedKey('password'), 'previous');
+    const api = { login: async () => ({ token: 'no-challenge' }) };
+    const { pool, passwords } = makePool({}, { secretStore: store, api });
+    await assert.rejects(pool.ensureLogin(), /OTP/);
+    assert.equal(passwords(), saved ? 0 : 1);
+    assert.equal(pool.status().length, 0);
+    assert.equal(await store.has(storedKey('session')), false);
+    assert.equal(await store.has(storedKey('password')), saved);
+  }
+});
+
+test('剩余尝试次数未知时立即停止并删除失效密码', async () => {
+  const store = createMemorySecretStore();
+  await store.set(storedKey('password'), 'old');
+  const api = { login: async () => { throw Object.assign(new Error('用户名或密码错误'), { code: 'password_failed', remaining: null }); } };
+  const { pool, passwords } = makePool({}, { api, secretStore: store });
+  await assert.rejects(pool.ensureLogin(), /用户名或密码错误/);
+  assert.equal(passwords(), 0);
+  assert.equal(await store.has(storedKey('password')), false);
+});
+
+test('失效密码删不掉时，重启后仍须手输，成功后才能恢复托管', async () => {
+  const store = createMemorySecretStore();
+  await store.set(storedKey('password'), 'old');
+  const remove = store.del;
+  store.del = async (key) => {
+    if (key.kind === 'password') throw new Error('删除被拒绝');
+    return remove(key);
+  };
+  const first = makePool({ correctPassword: 'new' }, { secretStore: store });
+  await assert.rejects(first.pool.ensureLogin(), /删除被拒绝/);
+  assert.deepEqual(first.api.passwordsSeen, ['old']);
+  const next = makePool({ correctPassword: 'new', password: 'new' }, { secretStore: store });
+  await next.pool.init();
+  await next.pool.syncAuthStatus();
+  assert.equal(next.pool.authStatus().savedPassword, false);
+  await next.pool.ensureLogin();
+  assert.deepEqual(next.api.passwordsSeen, ['new']);
+  assert.equal(next.passwords(), 1);
+  assert.equal(next.pool.authStatus().savedPassword, true);
+  await next.pool.logout();
+  await next.pool.ensureLogin();
+  assert.equal(next.passwords(), 1);
+  await next.pool.logout();
+});
+
+test('注销等待在途令牌写完并删除，再启动不能恢复旧令牌', async () => {
+  const store = createMemorySecretStore();
+  const started = gate();
+  const resume = gate();
+  const put = store.set;
+  store.set = async (key, value) => {
+    if (key.kind === 'session') { started.open(); await resume.p; }
+    return put(key, value);
+  };
+  const { pool } = makePool({}, { secretStore: store });
+  const login = pool.ensureLogin();
+  await started.p;
+  const logout = pool.logout();
+  resume.open();
+  await assert.rejects(login, /已执行注销/);
+  await logout;
+  const next = makePool({}, { secretStore: store });
+  await next.pool.init();
+  assert.equal(next.pool.status().length, 0);
+  assert.equal(await store.has(storedKey('password')), true);
+});
+
+test('清凭据等待在途密码写完，撤销期间的登录不能再写入', async () => {
+  const store = createMemorySecretStore();
+  const started = gate();
+  const resume = gate();
+  const put = store.set;
+  store.set = async (key, value) => {
+    if (key.kind === 'password') { started.open(); await resume.p; }
+    return put(key, value);
+  };
+  const { pool } = makePool({}, { secretStore: store });
+  const login = pool.ensureLogin();
+  await started.p;
+  const logout = pool.logout({ clearPassword: true });
+  resume.open();
+  await assert.rejects(login, /已执行注销/);
+  const result = await logout;
+  assert.equal(result.deletedPassword, true);
+  assert.equal(store.size(), 0);
+});
+
+test('持久化成功才可接管，删除出错时注销返回错误', async () => {
+  const store = createMemorySecretStore();
+  const put = store.set;
+  store.set = async (key, value) => {
+    if (key.kind === 'session') throw new Error('不可写');
+    return put(key, value);
+  };
+  const { pool } = makePool({}, { secretStore: store });
+  await pool.ensureLogin();
+  assert.equal(pool.canResumeSession, false);
+  await pool.logout();
+  store.set = put;
+  await pool.ensureLogin();
+  assert.equal(pool.canResumeSession, true);
+  store.del = async () => { throw new Error('删除被拒绝'); };
+  await assert.rejects(pool.logout(), /删除被拒绝/);
+  assert.equal(pool.canResumeSession, false);
+  assert.equal(pool.status().length, 0);
+});
+
+test('并行登录共用凭据库时只有一次自动提交', async () => {
+  const store = createMemorySecretStore();
+  await store.set(storedKey('password'), 'saved');
+  const claim = store.claim.bind(store);
+  const bothReady = gate();
+  let attempts = 0;
+  store.claim = async (...args) => {
+    if (++attempts === 2) bothReady.open();
+    await bothReady.p;
+    return claim(...args);
+  };
+  const first = makePool({ password: null }, { secretStore: store });
+  const second = makePool({ password: null }, { secretStore: store });
+  const results = await Promise.allSettled([first.pool.ensureLogin(), second.pool.ensureLogin()]);
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(first.api.logins + second.api.logins, 1);
+  assert.equal(first.passwords() + second.passwords(), 1);
+  await first.pool.logout();
+  await second.pool.logout();
+});
+
+test('令牌恢复期间注销不能重新装入旧令牌', async () => {
+  const store = createMemorySecretStore();
+  const first = makePool({}, { secretStore: store });
+  await first.pool.ensureLogin();
+  first.pool.closeAll('重启', { clearPersisted: false });
+  const get = store.get;
+  const started = gate();
+  const resume = gate();
+  store.get = async (key) => {
+    const value = await get(key);
+    if (key.kind === 'session') { started.open(); await resume.p; }
+    return value;
+  };
+  const next = makePool({}, { secretStore: store });
+  const login = next.pool.ensureLogin();
+  await started.p;
+  await next.pool.logout();
+  resume.open();
+  await assert.rejects(login, /已执行注销/);
+  assert.equal(next.pool.status().length, 0);
+  assert.equal(next.api.logins, 0);
+});
+
+test('手输成功但新密码写入失败时保留旧密码的防重放标记', async () => {
+  const store = createMemorySecretStore();
+  await store.set(storedKey('password'), 'old');
+  await store.set(storedKey('password-attempt'), 'interrupted');
+  const put = store.set;
+  store.set = async (key, value) => {
+    if (key.kind === 'password') throw new Error('不可写');
+    return put(key, value);
+  };
+  const { pool, passwords, api } = makePool({ correctPassword: 'new', password: 'new' }, { secretStore: store });
+  await pool.ensureLogin();
+  assert.equal(passwords(), 1);
+  assert.deepEqual(api.passwordsSeen, ['new']);
+  assert.equal(await store.get(storedKey('password-attempt')), 'interrupted');
+  assert.equal(await store.get(storedKey('password')), 'old');
+  assert.equal(pool.authStatus().savedPassword, false);
+  await pool.logout();
+});
+
+test('重登后再次收到 401 也清除持久化令牌，且不进行第三次登录', async () => {
+  const store = createMemorySecretStore();
+  const invalid = Object.assign(new Error('令牌无效'), { code: 'unauthorized' });
+  const { pool, config, api } = makePool({ tokenError: invalid }, { secretStore: store });
+  await assert.rejects(pool.run(config.assets['web-1'], 'ops', 'id', 1000), /令牌无效/);
+  assert.equal(api.logins, 2);
+  assert.equal(await store.has(storedKey('session')), false);
+  assert.equal(pool.status().length, 0);
 });

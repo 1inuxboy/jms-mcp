@@ -45,6 +45,9 @@ cp -n config.example.json ~/.jms-mcp/config.json   # -n：已有配置时不覆�
 | `koko.host` / `koko.port` | `jumpserver.example.com` / `2222` | 填写管理员提供的 KoKo 主机名和 SSH 端口 |
 | `koko.hostKeySha256` | 必填 | 通过受信渠道向管理员核实 KoKo 的 SSH 主机公钥 SHA256 指纹，再替换示例占位符。指纹不一致时会拒绝连接 |
 | `ttlHours` | 24 | 登录态的本地上限，最大 24。实际有效期取它和 JumpServer 返回的过期时间中较早的 |
+| `auth.mode` | `"keychain-totp"` | `keychain-totp` 将密码托管在本机凭据库，日常重登需输入 TOTP。`interactive` 每次登录都手输密码 |
+| `auth.persistSession` | 随 `mode`（`keychain-totp` 默认 `true`，`interactive` 默认 `false`） | broker 是否加密保存登录态。保存成功后，同一用户和入口可在原有效期内重启或增删资产而免于重新登录 |
+| `auth.otpChannel` | 随 `mode`（`keychain-totp` 默认 `"auto"`，`interactive` 默认 `"prompt"`） | 动态码输入通道：`auto`（客户端支持 MCP Elicitation 时弹出原生填空卡片，不支持或自动拒绝时退回聊天回复 `jms_verify_otp`，适配手机端 / Codex / Antigravity）、`chat`（始终走聊天两阶段验证，无密码时速败不弹桌面窗）、`prompt`（仅电脑桌面弹窗） |
 | `jumpserver.baseUrl` | `https://<koko.host>` | JumpServer 网页地址，API 走这里；只有地址不同时才写 |
 | `assets.<名>.id` | 省略 | 资产 UUID。省略时按名称查；写了会直接使用，主机名核对能发现写错 |
 | `assets.<名>.remoteTimeout` | `true` | 目标不是 Linux，或没有 `timeout`、`bash` 时才关 |
@@ -94,20 +97,23 @@ tool_timeout_sec = 1500
 
 ## 5. 验证
 
-1. 让 AI 调用 `jms_list`：应能看到你配置的资产和账号，`activeSessions` 为空，**此时不会弹窗**。
+1. 让 AI 调用 `jms_list` 查看配置的资产和账号。`activeSessions` 为空表示尚需登录，有有效登录态时可直接执行命令。
 2. 让 AI 在某个资产上执行一条只读命令，例如 `hostname`：
-   - 会依次弹出两个窗口，标题都是「JumpServer 登录 - 你的用户名」。先输入**登录密码**，再输入**当前的动态码**。
-   - 窗口里会写明：是哪个资产、哪个账号触发了这次登录，为什么需要输入密码，以及密码只用于这一次登录、不会保存、不会交给 AI。先核对用户名是你自己、触发的操作是你预期的，再输入。
+   - 默认模式下，首次登录依次输入密码和动态码。如果已经托管了可用密码，只需输入动态码。
+   - 输入前核对窗口中的用户名、资产、账号和有效期。密码窗口会说明登录成功后是否将密码保存到本机凭据库。
    - 密码或动态码输错时，窗口里会直接用「⚠️」提示原因和剩余次数，可以当场重输；剩余次数不多时会停下并弹出提示框，不会替你继续试，避免账号被锁。
-   - 登录成功后会有一条系统通知，写明有效期。密码和动态码支持任意字符，包括引号、反斜杠、`%`、`$`、中文和空格，原样提交，不做任何转义或裁剪。
+   - 密码支持引号、反斜杠、中文和空格。动态码应为验证器显示的 6 至 8 位数字。macOS 会在登录成功后通知有效期。
 3. 返回的 `stdout` 是目标主机名，`sessionExpiresAt` 约在 24 小时之后，说明登录成功。
 4. 再换一个资产或账号执行命令，**不应再弹窗**。
 
 ## 常用命令
 
 ```bash
-node src/cli.js status   # 查看 broker 与登录态的剩余有效期
-node src/cli.js stop     # 结束登录态并停止 broker（收回授权）
+node src/cli.js status       # 查看 broker、认证模式与登录态剩余有效期
+node src/cli.js stop         # 结束登录态（含持久化令牌）并停止 broker（收回授权）
+node src/cli.js auth save    # 弹窗保存 JumpServer 登录密码到本机系统凭据库（之后仅需输 TOTP）
+node src/cli.js auth status  # 查看认证模式与系统凭据库状态（不输出任何机密）
+node src/cli.js auth clear   # 清除系统凭据库中的保存密码与登录态，并注销当前 broker
 ```
 
 遇到问题看 [04-排障](04-troubleshooting.md)。

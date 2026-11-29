@@ -6,6 +6,11 @@
   },
   "user": "<你的 JumpServer 用户名>",
   "ttlHours": 24,
+  "auth": {
+    "mode": "keychain-totp",
+    "persistSession": true,
+    "otpChannel": "auto"
+  },
   "assets": {
     "demo-server": {
       "accounts": ["ops", "admin"],

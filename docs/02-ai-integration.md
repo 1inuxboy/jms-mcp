@@ -8,7 +8,7 @@
 - `jms_list` 里没有该资产，或 jms MCP 不可用 → 才回退到别的方式，并向用户说明回退原因。
 - 绕过 JumpServer 的直连（如 root 直连）只用于应急，且要用户明确同意。
 
-## 三个工具
+## 四个工具
 
 ### `jms_list`（只读，不触发登录）
 
@@ -18,9 +18,10 @@
 |---|---|
 | `koko` | JumpServer 入口 |
 | `ttlHours` | 登录态本地上限 |
+| `auth` | 认证配置：`mode`（`keychain-totp` / `interactive`）、`persistSession`、`otpChannel`（`auto` / `chat` / `prompt`）、`secretStore`、`savedPassword`（是否已托管密码） |
 | `assets[]` | 可用资产：`name`、`description`、`defaultAccount`、`accounts`、`privilegedAccounts` |
 | `activeSessions[]` | 当前登录态：`account` 是 JumpServer 用户名，含 `expiresAt`、`remainingMinutes`；为空表示还没登录或已过期 |
-| `warning` | 仅在 broker 运行旧代码时出现，不影响使用 |
+| `warning` | broker 的代码或配置已变化且当前无法换新。此时 `jms_exec` 会拒绝执行 |
 
 **每次开始远程操作前先调用一次**，确认资产名、可用账号，以及是否已登录。
 
@@ -34,24 +35,37 @@
 | `privileged` | 否 | 用特权账号时必须同时传 `account` 和 `privileged=true` |
 | `timeout_sec` | 否 | 1–600，默认 60 |
 
-返回 `asset`、`account`、`exitCode`、`stdout`、`stderr`、`sessionExpiresAt`（登录态到期时间）；超时会多带 `timedOut` 和 `note`，输出超过 256KB 会带 `truncated`。
+返回 `asset`、`account`、`exitCode`、`stdout`、`stderr`、`sessionExpiresAt`（登录态到期时间）；超时会多带 `timedOut` 和 `note`，输出超过 256KB 会带 `truncated`。若配置为 `otpChannel="auto"/"chat"` 且当前无有效登录态（客户端不支持 MCP Elicitation 原生表单时），会立即返回 `status: "otp_required"` 与 `challengeId`（90 秒内有效）。
+
+### `jms_verify_otp`
+
+| 参数 | 必填 | 说明 |
+|---|---|---|
+| `challenge_id` | 是 | `jms_exec` 返回 `status="otp_required"` 时的 `challengeId` |
+| `code` | 是 | 用户提供的 6–8 位一次性 MFA 动态码 |
+
+完成动态码校验并建立最长 24 小时的共享登录态（普通账号与特权账号均可直接使用），随后重新调用原 `jms_exec`。若动态码输错且返回 `retryable: true`，可提示用户等验证器刷新后用同一 `challenge_id` 重试（最多 3 次）。
 
 ### `jms_logout`
 
-结束本机登录态，对所有 AI 会话生效，之后再执行命令要重新输入密码和动态码。**不要在每个任务结束时调用**：登录态到期会自动失效，主动结束会让用户一天里多输好几次密码。只在用户明确要求收回授权，或离开电脑前用户让你收尾时使用。
+成功后，共用该 broker 的会话都需要重新认证（同时销毁未完成的 OTP 挑战）。注销保留托管密码。使用 `inprocess` 时，注销只影响当前 MCP 进程。仅在用户明确要求收回授权时调用。
 
 ## 登录是怎么回事
 
-- 没有登录态时，第一次 `jms_exec` 会在用户桌面**依次弹出两个窗口**：先输入 JumpServer 登录密码，再输入 MFA 动态码，各最多等 2 分钟。
-- 登录一次后，登录态在本机所有 AI 会话间共享，有效期内**连接任何资产、任何账号都不再弹窗**。
+- **已托管密码且 `otpChannel="auto"`（默认，适配手机端 / Claude Code / Codex / Antigravity）**：
+  - 客户端支持 MCP Form Elicitation 时，直接在客户端弹出原生动态码填空卡片（动态码不进入大模型上下文），提交后自动继续执行命令。
+  - 客户端不支持 Elicitation 或自动拒绝（如部分 Codex 版本、Antigravity、Orca 手机端）时，`jms_exec` 立即返回 `status="otp_required"`（不卡死等待看不见的桌面弹窗）。AI 向用户展示触发信息（用户、入口、目标资产与账号），待用户回复 6 位动态码后调用 `jms_verify_otp`，再继续执行命令。
+- **纯桌面弹窗（`otpChannel="prompt"`）或尚未托管密码**：
+  - 在电脑桌面弹窗输入；**JumpServer 登录密码和 TOTP 种子永远不走聊天或表单**。若在 Web 修改了密码导致本机托管密码失效，需先在电脑终端执行 `node src/cli.js auth save` 更新。
+- 登录一次后，登录态在本机所有 AI 会话间共享，有效期内**连接任何资产、任何账号（含特权账号）都不再验证**；开启 `persistSession` 后，有效期内重启或修改资产配置也不再重登。
 - 每条命令内部会申请一个一次性连接令牌，再连 KoKo 执行，结束即断开。这是内部细节，不需要也不应该由 AI 处理。
 
 ## 必须遵守的规则
 
 | 规则 | 原因 |
 |---|---|
-| **不索要、不代填、不保存密码、OTP、TOTP 种子或令牌** | 密码和动态码只能由人在弹窗里输入，设计上不经过 AI |
-| 首次执行前告诉用户「将弹出两个窗口，先密码后动态码，请核对用户名」 | 弹窗最多等 2 分钟，用户没准备好会超时失败 |
+| **严禁索要、代填、保存 JumpServer 密码、TOTP 种子或长期令牌** | 密码只能由人在电脑本机弹窗或 `auth save` 录入；仅当 `jms_exec` 返回 `status="otp_required"` 时，才可请用户提供当次 6 位一次性动态码用于 `jms_verify_otp` |
+| 请求用户回复 6 位动态码前，必须展示 `otp_required` 中的触发信息（用户、入口、资产、账号及是否特权） | 让用户在手机端也能一眼核对操作来源，防误授权 |
 | 默认只用非特权账号 | 特权账号（`privileged=true`）登录后不再有额外 MFA，所以仅在用户明确要求，或任务确需 sudo 时使用，并先说明原因 |
 | 命令前先判断是否只读 | 每条命令都进入 JumpServer 审计，操作要可追溯、可解释 |
 | 写操作、重启、删除先向用户确认 | 生产服务器的变更必须先报告变更内容、影响范围和回滚方式，得到明确确认后再执行 |
@@ -72,7 +86,7 @@
 flowchart TD
   A["jms_list：确认资产与账号"] --> B{"activeSessions 非空？"}
   B -->|是| D["jms_exec 执行命令"]
-  B -->|否| C["告知用户：将弹出密码和动态码两个窗口"]
+  B -->|否| C["根据 auth.savedPassword 提示需要输入的凭据"]
   C --> D
   D --> E{"exitCode == 0？"}
   E -->|是| F["汇报结果"]
@@ -110,7 +124,7 @@ flowchart TD
 ## JumpServer 纳管资产走 jms MCP
 
 - 目标主机已纳管到 JumpServer（以 `jms_list` 为准）时，远程命令优先用 `jms_exec`，不走 SSH 直连或跳板。
-- 没有登录态时首次执行会在用户桌面弹出两个窗口（先密码，后 MFA 动态码）：只提示用户去输入，不索要、代填或保存密码、OTP、TOTP 种子或令牌。
+- 没有登录态时：若 `jms_exec` 返回 `status="otp_required"`，向用户展示触发的资产、账号、JumpServer 用户和入口，请用户回复 6 位一次性动态码并调用 `jms_verify_otp` 完成登录；否则按桌面弹窗提示用户。严禁通过聊天索要或保存 JumpServer 登录密码、TOTP 种子或长期令牌。
 - 登录后连接任何资产、账号都不再弹窗；登录态到期自动失效，不要在每个任务结束时调用 `jms_logout`，仅在用户明确要求收回授权时使用。
 - 默认使用非特权账号；特权账号（`privileged=true`）登录后没有额外 MFA，仅在用户明确要求或任务确需 sudo 时使用，并先说明原因。
 - 命令前先判断是否只读；写操作、重启、删除先向用户确认。

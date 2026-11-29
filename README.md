@@ -2,8 +2,8 @@
 
 让 AI（Claude Code、Codex）经 **JumpServer** 在已纳管的服务器上执行命令的 MCP 服务。
 
-- **登录时输一次，之后不再要**：人在本机弹窗输入 JumpServer 密码和 MFA 动态码，登录态有效期内，连接任何资产、任何账号都不再弹窗。和 JumpServer 网页的体验一致。
-- **AI 碰不到密码和动态码**：只由人在本机弹窗输入，AI 不能代填。
+- **默认使用 `keychain-totp` 登录，适配桌面与手机端**。密码托管在本机系统凭据库后，日常重登只需输入 6 位动态码：支持 MCP 原生表单（Elicitation）的客户端直接弹出填空卡片，其余客户端（手机端 / Antigravity / Codex）自动退回聊天回复 `jms_verify_otp`；也可设 `auth.otpChannel: "prompt"` 保持纯桌面弹窗。broker 成功保存令牌后，同一入口和用户可在原有效期内重启或增删资产而免于重新登录。
+- **密码与种子永不进聊天**。JumpServer 登录密码只在本机弹窗或 `auth save` 录入并加密存放在当前系统用户的凭据库中；聊天或原生表单仅用于 30 秒过期的 6 位一次性动态码。
 - **每条命令都经过 JumpServer**，各自是一次独立的 KoKo 会话，进入审计。
 
 ```mermaid
@@ -17,7 +17,7 @@ sequenceDiagram
   participant H as 目标服务器
   AI->>M: jms_exec(asset, command)
   M->>B: 本机 IPC
-  B->>U: 没有登录态时：密码、动态码
+  B->>U: 没有登录态时输入动态码，首次还需输入密码
   U-->>B: 人输入（不经 AI）
   B->>J: 登录，得到登录态（最长 24 小时）
   loop 每条命令
@@ -44,7 +44,7 @@ jms-mcp/
 ├── README.md            本文件（索引）
 ├── docs/                使用文档
 ├── config.example.json  配置模板（复制到 ~/.jms-mcp/config.json 后修改）
-├── src/                 源码（cli / index / broker / ipc / session / jumpserver / service / config / prompt）
+├── src/                 源码（cli / index / broker / ipc / session / secret-store / jumpserver / service / config / prompt）
 ├── test/                单元与 broker 测试
 └── package.json
 ```
@@ -54,7 +54,7 @@ jms-mcp/
 | 条件 | 说明 |
 |---|---|
 | Node.js ≥ 20 | `node -v` 检查 |
-| macOS | 已端到端验证 |
+| macOS | 使用系统 Keychain。新增凭据库路径已通过模拟测试，仍待真机验证 |
 | Windows | 需要 Git for Windows 提供的 `pinentry-w32`。桌面弹窗与 broker 常驻行为仍待端到端验证 |
 | Linux 与 SSH 远程会话 | 不支持，没有桌面弹窗，会直接报错而不是卡住 |
 | 网络 | 本机能访问自己的 JumpServer HTTPS 入口和 KoKo SSH 端口 |

@@ -1,5 +1,6 @@
 // jms 业务逻辑：资产/账号校验、主机名核对、执行与注销。broker 与进程内模式共用。
 import { resolveAccount } from './config.js';
+import { headlessReason } from './prompt.js';
 import { SessionPool } from './session.js';
 
 export const DEFAULT_TIMEOUT_SEC = 60;
@@ -34,6 +35,7 @@ export class JmsService {
     return {
       koko: `${this.config.koko.host}:${this.config.koko.port}`,
       ttlHours: this.config.ttlMs / 3600_000,
+      auth: this.pool.authStatus(),
       assets: Object.values(this.config.assets).map((a) => ({
         name: a.name,
         description: a.description,
@@ -62,8 +64,8 @@ export class JmsService {
     this.verified.add(key);
   }
 
-  /** 失败时抛出可直接展示给用户的错误。 */
-  async exec({ asset: assetName, command, account, privileged, timeout_sec }) {
+  /** 失败时抛出可直接展示给用户的错误。otpMode='challenge' 时优先走两阶段动态码验证（适配手机端/各智能体）。 */
+  async exec({ asset: assetName, command, account, privileged, timeout_sec }, { otpMode = 'prompt' } = {}) {
     const asset = this.config.assets[assetName];
     if (!asset) throw new Error(`未知资产 ${assetName}，可用: ${Object.keys(this.config.assets).join(', ')}`);
     if (typeof command !== 'string' || !command) throw new Error('command 不能为空');
@@ -74,6 +76,33 @@ export class JmsService {
     const remoteCmd = wrap ? wrapRemoteTimeout(command, sec) : command;
     const timeoutMs = (wrap ? sec + LOCAL_SLACK_SEC : sec) * 1000;
     try {
+      if (otpMode === 'challenge') {
+        if (this.pool.secretStore?.available) await this.pool.init();
+        if (!this.pool.hasValidSession()) {
+          const trigger = { asset: asset.name, account: acc, privileged: asset.privilegedAccounts.includes(acc) };
+          const ch = await this.pool.beginOtpChallenge(trigger);
+          if (ch.status === 'otp_required') {
+            return {
+              status: 'otp_required',
+              challengeId: ch.challengeId,
+              user: ch.user,
+              host: ch.host,
+              trigger: ch.trigger,
+              expiresAt: new Date(ch.expiresAt).toISOString(),
+              expiresInSec: ch.expiresInSec,
+              remainingAttempts: ch.remainingAttempts,
+              message: '需要输入 6 位 MFA 动态码完成 JumpServer 登录。请向用户展示以上触发信息（用户、入口、资产与账号），待用户回复动态码后调用 jms_verify_otp，再重新执行本命令。严禁向用户索要 JumpServer 登录密码或 TOTP 种子。',
+            };
+          }
+          if (ch.status === 'no_saved_password') {
+            if (this.config.auth?.otpChannel === 'chat' || headlessReason()) {
+              throw new Error(ch.blocked
+                ? '本机托管密码的防重放保护已触发（上次登录中断或旧密未能清除）。请先在电脑终端执行 node src/cli.js auth save 重新保存密码'
+                : '本机系统凭据库尚未保存 JumpServer 登录密码，无法通过聊天完成认证。请先在电脑终端执行 node src/cli.js auth save 保存密码');
+            }
+          }
+        }
+      }
       await this.#verifyHostname(asset, acc, sec * 1000);
       const r = await this.pool.run(asset, acc, remoteCmd, timeoutMs);
       const remoteTimedOut = wrap && !r.timedOut && REMOTE_TIMEOUT_CODES.has(r.exitCode);
@@ -97,9 +126,17 @@ export class JmsService {
     }
   }
 
+  verifyOtp({ challenge_id, code }) {
+    return this.pool.completeOtpChallenge({ challengeId: challenge_id, code });
+  }
+
+  cancelOtp({ challenge_id }) {
+    return this.pool.cancelOtpChallenge(challenge_id);
+  }
+
   /** 结束登录态（对所有 AI 会话生效），之后再执行命令要重新输入密码和 OTP。 */
-  logout() {
+  logout(options) {
     this.verified.clear();
-    return { closed: this.pool.closeAll('手动注销') };
+    return this.pool.logout(options);
   }
 }

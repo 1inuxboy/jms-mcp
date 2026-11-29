@@ -1,6 +1,6 @@
 {
   "name": "jms-mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "经 JumpServer KoKo 执行远程命令的 MCP：人在本机弹窗输入 MFA，AI 在有效期内复用连接",
   "type": "module",
   "bin": {

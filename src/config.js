@@ -1,9 +1,12 @@
 // 读取并校验 jms-mcp 配置。配置只描述“去哪、用谁”，不含任何密码、OTP 或令牌。
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export const DEFAULT_CONFIG_PATH = join(homedir(), '.jms-mcp', 'config.json');
+export const AUTH_MODES = ['keychain-totp', 'interactive'];
+export const OTP_CHANNELS = ['auto', 'chat', 'prompt'];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NAME_RE = /^[A-Za-z0-9._-]+$/;
@@ -34,6 +37,42 @@ export function normalizeConfig(raw) {
   // 登录态的本地上限；实际有效期取它与 JumpServer 返回的过期时间中较早者
   const ttlHours = raw?.ttlHours ?? 24;
   if (!(ttlHours > 0 && ttlHours <= 24)) errors.push('ttlHours 必须在 (0, 24] 之间');
+
+  const pending = [raw];
+  while (pending.length) {
+    const obj = pending.pop();
+    if (!obj || typeof obj !== 'object') continue;
+    for (const [field, value] of Object.entries(obj)) {
+      // assets 的直属键是资产名，其余各层的键是配置字段。
+      if (obj !== raw.assets && /^(password|token|secret|otp|totpSecret)$/i.test(field)) {
+        errors.push(`config.json 禁止存放机密字段 ${field}`);
+      } else if (value && typeof value === 'object') {
+        pending.push(value);
+      }
+    }
+  }
+
+  const rawAuth = raw?.auth;
+  if (rawAuth !== undefined && (typeof rawAuth !== 'object' || rawAuth === null || Array.isArray(rawAuth))) {
+    errors.push('auth 必须是对象');
+  }
+  const authMode = rawAuth?.mode ?? 'keychain-totp';
+  if (!AUTH_MODES.includes(authMode)) {
+    errors.push(`auth.mode 只支持 ${AUTH_MODES.join(' 或 ')}`);
+  }
+  let persistSession;
+  if (rawAuth?.persistSession !== undefined) {
+    if (typeof rawAuth.persistSession !== 'boolean') errors.push('auth.persistSession 必须是布尔值');
+    persistSession = Boolean(rawAuth.persistSession);
+  } else {
+    persistSession = authMode === 'keychain-totp';
+  }
+  const otpChannel = rawAuth?.otpChannel ?? (authMode === 'keychain-totp' ? 'auto' : 'prompt');
+  if (!OTP_CHANNELS.includes(otpChannel)) {
+    errors.push(`auth.otpChannel 只支持 ${OTP_CHANNELS.join('、')}`);
+  } else if (authMode === 'interactive' && otpChannel === 'chat') {
+    errors.push('auth.mode 为 interactive 时不支持 auth.otpChannel=chat，请使用 keychain-totp');
+  }
 
   const assets = {};
   for (const [name, a] of Object.entries(raw?.assets ?? {})) {
@@ -70,22 +109,39 @@ export function normalizeConfig(raw) {
     jumpserver: { baseUrl },
     ttlMs: Math.round(ttlHours * 3600_000),
     pinentryPath: raw.pinentryPath ?? null,
+    auth: { mode: authMode, persistSession, otpChannel },
     assets,
   };
+}
+
+/** 仅用于判定两个配置是否指向同一 JumpServer 入口与同一用户（不含机密） */
+export function authIdentityOf(config) {
+  return createHash('sha256').update(`${config.jumpserver.baseUrl}\0${config.user}`).digest('hex').slice(0, 16);
 }
 
 export function configPath(env = process.env) {
   return expandHome(env.JMS_MCP_CONFIG || DEFAULT_CONFIG_PATH);
 }
 
-export function loadConfig(path = configPath()) {
+export function loadConfigSnapshot(path = configPath()) {
+  let source;
+  try {
+    source = readFileSync(expandHome(path));
+  } catch (e) {
+    throw new Error(`读取 jms-mcp 配置失败 (${path}): ${e.message}`, { cause: e });
+  }
   let raw;
   try {
-    raw = JSON.parse(readFileSync(expandHome(path), 'utf8'));
-  } catch (e) {
-    throw new Error(`读取 jms-mcp 配置失败 (${path}): ${e.message}`);
+    raw = JSON.parse(source.toString('utf8'));
+  } catch {
+    // JSON.parse 的错误信息可能含原始输入。
+    throw new Error(`读取 jms-mcp 配置失败 (${path}): JSON 格式无效`);
   }
-  return normalizeConfig(raw);
+  return { config: normalizeConfig(raw), source };
+}
+
+export function loadConfig(path = configPath()) {
+  return loadConfigSnapshot(path).config;
 }
 
 /**

@@ -3,8 +3,9 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, connect } from 'node:net';
 import { rmSync } from 'node:fs';
-import { configPath as defaultConfigPath, loadConfig } from './config.js';
+import { authIdentityOf, configPath as defaultConfigPath, loadConfigSnapshot } from './config.js';
 import { buildId, endpoint, ensureRuntimeDir, lineReader, newToken, runtimeDir, tokenPath, writeToken } from './ipc.js';
+import { createSecretStore } from './secret-store.js';
 import { JmsService } from './service.js';
 import { SessionPool } from './session.js';
 
@@ -43,36 +44,73 @@ export async function startBroker(opts = {}) {
   const cfgPath = opts.cfgPath ?? defaultConfigPath();
   const log = opts.log ?? ((m) => process.stderr.write(`${new Date().toISOString()} [broker] ${m}\n`));
   let service = opts.service;
+  let configSource;
   if (!service) {
-    const config = loadConfig(cfgPath);
-    service = new JmsService(config, new SessionPool(config, { log }));
+    const { config, source } = loadConfigSnapshot(cfgPath);
+    configSource = source;
+    const secretStore = opts.secretStore === undefined ? createSecretStore({ dir, log }) : opts.secretStore;
+    service = new JmsService(config, new SessionPool(config, { log, secretStore }));
   }
+  const id = buildId(cfgPath, configSource);
+  await service.pool.init();
   const idleExitMs = opts.idleExitMs ?? IDLE_EXIT_MS;
   const exit = opts.exit ?? ((code) => process.exit(code));
-  const id = buildId(cfgPath);
+  const authIdentity = authIdentityOf(service.config);
+  const persistSession = Boolean(service.config.auth?.persistSession);
+  const otpChannel = service.config.auth?.otpChannel ?? 'auto';
   const token = newToken();
   const path = endpoint(dir);
   let lastActivity = Date.now();
   let busy = 0;
+  let stopping = false;
 
   const handle = async (msg) => {
     if (!sameToken(msg.token, token)) return { ok: false, code: 'EAUTH', error: '令牌不匹配' };
+    if (msg.expectedBuildId !== undefined && msg.expectedBuildId !== id) {
+      return { ok: false, code: 'ESTALE', error: 'broker 配置或代码已变化，请重新调用' };
+    }
+    if (stopping) return { ok: false, code: 'EBUSY', error: 'broker 正在退出' };
     lastActivity = Date.now();
     switch (msg.op) {
       case 'hello':
-        return { ok: true, result: { pid: process.pid, buildId: id, activeSessions: service.pool.sessions.size } };
+        return {
+          ok: true,
+          result: {
+            pid: process.pid,
+            buildId: id,
+            activeSessions: service.pool.sessions.size,
+            authIdentity,
+            persistSession,
+            otpChannel,
+            canResumeSession: service.pool.canResumeSession,
+          },
+        };
       case 'list':
+        await service.pool.syncAuthStatus();
         return { ok: true, result: { ...service.list(), broker: { pid: process.pid, buildId: id } } };
       case 'exec':
-        return { ok: true, result: await service.exec(msg.args ?? {}) };
-      case 'logout':
-        return { ok: true, result: service.logout(msg.args ?? {}) };
-      case 'shutdown':
-        if (msg.args?.ifIdle && (service.pool.sessions.size > 0 || busy > 1)) {
+        return { ok: true, result: await service.exec(msg.args ?? {}, msg.options ?? {}) };
+      case 'verify_otp':
+        return { ok: true, result: await service.verifyOtp(msg.args ?? {}) };
+      case 'cancel_otp':
+        return { ok: true, result: service.cancelOtp(msg.args ?? {}) };
+      case 'logout': {
+        if (msg.args?.authIdentity !== undefined && msg.args.authIdentity !== authIdentity) {
+          return { ok: false, code: 'ESTALE', error: '当前配置与 broker 的 JumpServer 入口或用户不同，已保留此 broker 的登录态' };
+        }
+        return { ok: true, result: await service.logout(msg.args ?? {}) };
+      }
+      case 'shutdown': {
+        if (msg.args?.ifIdle && (service.pool.sessions.size > 0 || service.pool.challenges.size > 0 || busy > 1)) {
           return { ok: false, code: 'EBUSY', error: '仍有活动连接，未退出' };
         }
-        setImmediate(() => stop('收到 shutdown'));
+        if (msg.args?.ifNotBusy && (busy > 1 || !service.pool.canResumeSession)) {
+          return { ok: false, code: 'EBUSY', error: '仍有执行中的请求或当前登录态无法恢复，未退出' };
+        }
+        await prepareStop(msg.args?.preserveSession !== true);
+        setImmediate(() => finishStop('收到 shutdown'));
         return { ok: true, result: { stopping: true } };
+      }
       default:
         return { ok: false, error: `未知操作 ${msg.op}` };
     }
@@ -111,22 +149,35 @@ export async function startBroker(opts = {}) {
   log(`已启动 pid=${process.pid} build=${id} endpoint=${path}`);
 
   const idleTimer = setInterval(() => {
-    if (service.pool.sessions.size === 0 && service.pool.pending.size === 0 && busy === 0 && Date.now() - lastActivity > idleExitMs) {
-      stop('无活动连接且空闲超时');
+    if (service.pool.sessions.size === 0 && service.pool.pending.size === 0 && service.pool.challenges.size === 0 && busy === 0 && Date.now() - lastActivity > idleExitMs) {
+      stop('无活动连接且空闲超时', { clearPersisted: false });
     }
   }, Math.min(60_000, idleExitMs));
 
-  let stopped = false;
-  function stop(reason) {
-    if (stopped) return;
-    stopped = true;
+  async function prepareStop(clearPersisted) {
+    stopping = true;
+    try {
+      if (clearPersisted) await service.logout();
+    } catch (e) {
+      stopping = false;
+      throw e;
+    }
+  }
+
+  function finishStop(reason) {
     log(`退出: ${reason}`);
     clearInterval(idleTimer);
-    service.pool.closeAll(`broker 退出: ${reason}`);
+    service.pool.closeAll(`broker 退出: ${reason}`, { clearPersisted: false });
     server.close();
     rmSync(tokenPath(dir), { force: true });
     if (process.platform !== 'win32') rmSync(path, { force: true });
     exit(0);
+  }
+
+  async function stop(reason, { clearPersisted = true } = {}) {
+    if (stopping) return;
+    await prepareStop(clearPersisted);
+    finishStop(reason);
   }
 
   return { stop, server, path, token, service };
@@ -135,7 +186,7 @@ export async function startBroker(opts = {}) {
 export async function runBroker() {
   const handle = await startBroker();
   if (!handle) return;
-  process.on('SIGINT', () => handle.stop('SIGINT'));
-  process.on('SIGTERM', () => handle.stop('SIGTERM'));
+  process.on('SIGINT', () => handle.stop('SIGINT', { clearPersisted: false }));
+  process.on('SIGTERM', () => handle.stop('SIGTERM', { clearPersisted: false }));
   process.on('uncaughtException', (e) => process.stderr.write(`${new Date().toISOString()} [broker] 未捕获异常: ${e.stack}\n`));
 }

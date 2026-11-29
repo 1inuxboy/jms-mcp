@@ -1,17 +1,23 @@
 // 登录态 + 一次性连接令牌：
-//  - 登录态：经 JumpServer API 用「密码 + OTP」登录一次，有效期内本机所有 AI 会话共享；
+//  - 登录态：经 JumpServer API 用「密码 + OTP」（或系统凭据库已保存密码 + 仅 OTP）登录一次，有效期内本机所有 AI 会话共享；
+//  - 可选将登录态加密保存到系统凭据库，跨 broker 重启或资产配置变更免重登；
 //  - 每条命令：用登录态申请一次性连接令牌（不再要 MFA），用令牌连 KoKo 执行，结束即断开。
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Client } from 'ssh2';
 import { JumpServerApi } from './jumpserver.js';
 import { askOtp, askPassword, composeDescription, notifyUser, showError } from './prompt.js';
+import { clearStoredCredentials, createSecretStore } from './secret-store.js';
 
 /** 密码在弹窗里最多输几次；剩余次数低于下限时不再让用户当场重输，避免把账号锁了 */
 const MAX_PASSWORD_ATTEMPTS = 3;
+const MAX_OTP_ATTEMPTS = 3;
 const MIN_REMAINING_FOR_RETRY = 3;
 /** 弹窗等待时长：找密码可能要翻密码管理器，给 5 分钟；动态码 30 秒一换，输密码后马上输，给 2 分钟 */
 export const PASSWORD_PROMPT_SEC = 300;
 export const OTP_PROMPT_SEC = 120;
+/** 聊天/表单 OTP 挑战在内存中的最长存活时间 */
+export const CHALLENGE_TTL_MS = 90_000;
+const OTP_CODE_RE = /^[0-9]{6,8}$/;
 const OUTPUT_LIMIT = 256 * 1024;
 const KOKO_READY_TIMEOUT_MS = 25_000;
 /** 超时发出 KILL/close 后，再等多久仍无 close 事件就直接返回，避免调用永久挂起 */
@@ -34,10 +40,25 @@ const minutes = (sec) => `${Math.round(sec / 6) / 10} 分钟`.replace('.0 ', ' '
 /**
  * 登录弹窗内容：说明是谁在请求、为什么要输入、输入的内容会怎么处理、多久不输入会自动关闭。
  * 返回 { headline, detail }，输错时由弹窗把错误提示置顶。
- * @param {{user: string, host: string, ttlMs: number, step: 'password'|'otp', context?: {asset: string, account: string, privileged?: boolean}|null}} o
+ * @param {{user: string, host: string, ttlMs: number, step: 'password'|'otp'|'otp-only', context?: {asset: string, account: string, privileged?: boolean}|null, savePassword?: boolean}} o
  */
-export function loginDialog({ user, host, ttlMs, step, context = null }) {
+export function loginDialog({ user, host, ttlMs, step, context = null, savePassword = false }) {
   const hours = Math.round(ttlMs / 360_000) / 10;
+  const who = context ? `AI 助手请求在 ${context.asset} 上以 ${context.account}${context.privileged ? '（特权账号）' : ''} 执行命令，` : '';
+  if (step === 'otp-only') {
+    return {
+      headline: '输入 MFA 动态码',
+      detail: [
+        `${who}已自动使用系统凭据库中的登录密码，请输入验证器 App 里当前的动态码。`,
+        '',
+        `用户：${user}（${host}）`,
+        '安全说明：动态码只用于本次登录，不会保存，也不会交给 AI。',
+        `有效期：登录后最长 ${hours} 小时，期间连接各服务器都不再需要输入。`,
+        '',
+        `仅 1 步 · ${minutes(OTP_PROMPT_SEC)}内未输入，窗口将自动关闭`,
+      ].join('\n'),
+    };
+  }
   if (step === 'otp') {
     return {
       headline: '输入 MFA 动态码',
@@ -49,7 +70,9 @@ export function loginDialog({ user, host, ttlMs, step, context = null }) {
       ].join('\n'),
     };
   }
-  const who = context ? `AI 助手请求在 ${context.asset} 上以 ${context.account}${context.privileged ? '（特权账号）' : ''} 执行命令，` : '';
+  const securityLine = savePassword
+    ? '安全说明：密码不写入日志、不交给 AI；登录成功后将加密保存到本机系统凭据库，下次到期仅需输入动态码。'
+    : '安全说明：密码只用于这一次登录，不会保存、不写入日志，也不会交给 AI。';
   return {
     headline: '输入 JumpServer 登录密码',
     detail: [
@@ -57,7 +80,7 @@ export function loginDialog({ user, host, ttlMs, step, context = null }) {
       '',
       `用户：${user}（${host}）`,
       '为什么要输入密码：JumpServer 要先确认是你本人，才会授权 AI 连接服务器。',
-      '安全说明：密码只用于这一次登录，不会保存、不写入日志，也不会交给 AI。',
+      securityLine,
       `有效期：登录后最长 ${hours} 小时，期间连接各服务器都不再需要输入。`,
       '',
       `第 1 步 / 共 2 步 · ${minutes(PASSWORD_PROMPT_SEC)}内未输入，窗口将自动关闭`,
@@ -143,9 +166,13 @@ export function execOnce(client, command, timeoutMs, killGraceMs = KILL_GRACE_MS
 }
 
 export class SessionPool {
+  #initPromise = null;
+  #storeQueue = Promise.resolve();
+  #pendingChallenge = null;
+
   /**
    * @param {ReturnType<import('./config.js').normalizeConfig>} config
-   * @param {{api?: any, clientFactory?: () => any, passwordPrompt?: typeof askPassword, otpPrompt?: typeof askOtp, showError?: typeof showError, notify?: typeof notifyUser, now?: () => number, log?: (msg: string) => void, killGraceMs?: number}} [deps]
+   * @param {{api?: any, clientFactory?: () => any, passwordPrompt?: typeof askPassword, otpPrompt?: typeof askOtp, showError?: typeof showError, notify?: typeof notifyUser, secretStore?: any, now?: () => number, log?: (msg: string) => void, killGraceMs?: number}} [deps]
    */
   constructor(config, deps = {}) {
     this.config = config;
@@ -158,20 +185,162 @@ export class SessionPool {
     this.now = deps.now ?? Date.now;
     this.log = deps.log ?? ((msg) => process.stderr.write(`[jms-mcp] ${msg}\n`));
     this.killGraceMs = deps.killGraceMs ?? KILL_GRACE_MS;
+    this.secretStore = deps.secretStore === undefined ? createSecretStore({ log: this.log }) : deps.secretStore;
     /** 只有一项：本机共享的登录态 { token, user, readyAt, expiresAt, timer } */
     this.sessions = new Map();
     /** 进行中的登录，并发调用共用一次 */
     this.pending = new Map();
+    /** 进行中的两阶段 OTP 挑战（仅存内存，最长 90s，验完或注销立即清除） */
+    this.challenges = new Map();
     /** 资产名 → { id, accounts: [{alias, name, username}] }，登录态失效时清空 */
     this.assetCache = new Map();
     /** 手动注销的代数：登录开始后发生过注销，该次登录的结果作废 */
     this.logoutEpoch = 0;
     /** 登录态或资产缓存每失效一次加一；依赖它的校验结果（如主机名核对）随之作废 */
     this.generation = 0;
+    /** 供 jms_list 同步展示是否已保存密码（不读取密码内容） */
+    this.hasSavedPasswordCached = false;
   }
 
-  /** 取有效登录态；没有或已过期则弹窗登录（密码 + OTP）。并发调用共用同一次登录。 */
+  #secretKey(kind) {
+    return { baseUrl: this.config.jumpserver.baseUrl, user: this.config.user, kind };
+  }
+
+  // 注销、到期和后续登录必须按发起顺序读写同一组凭据。
+  #withStore(action) {
+    const result = this.#storeQueue.then(action);
+    this.#storeQueue = result.catch(() => {});
+    return result;
+  }
+
+  #assertEpoch(epoch) {
+    if (epoch !== this.logoutEpoch) throw new Error('登录期间已执行注销，本次登录已作废');
+  }
+
+  #useSavedPassword() {
+    return this.config.auth?.mode === 'keychain-totp' && Boolean(this.secretStore?.available);
+  }
+
+  #usePersistSession() {
+    return Boolean(this.config.auth?.persistSession) && Boolean(this.secretStore?.available);
+  }
+
+  get canResumeSession() {
+    const entry = this.sessions.get(LOGIN_KEY);
+    return Boolean(entry?.persisted && this.now() < entry.expiresAt);
+  }
+
+  hasValidSession() {
+    const cur = this.sessions.get(LOGIN_KEY);
+    if (cur && this.now() < cur.expiresAt) return true;
+    if (cur) this.close(LOGIN_KEY, '已到有效期');
+    return false;
+  }
+
+  #dropChallenge(id, reason) {
+    const ch = this.challenges.get(id);
+    if (!ch) return false;
+    clearTimeout(ch.timer);
+    ch.password = null;
+    ch.jar?.clear?.();
+    this.challenges.delete(id);
+    this.log(`OTP 挑战已结束 ${id}: ${reason}`);
+    return true;
+  }
+
+  #clearAllChallenges(reason) {
+    for (const id of [...this.challenges.keys()]) this.#dropChallenge(id, reason);
+  }
+
+  async #finalizeLogin(res, epoch) {
+    const { user, ttlMs } = this.config;
+    this.#assertEpoch(epoch);
+    const readyAt = this.now();
+    const expiresAt = Math.min(readyAt + ttlMs, res.expiresAt ?? Infinity);
+    let persisted = false;
+    if (this.#usePersistSession()) {
+      const payload = JSON.stringify({ token: res.token, user, baseUrl: this.config.jumpserver.baseUrl, readyAt, expiresAt });
+      try {
+        await this.#withStore(() => this.secretStore.set(this.#secretKey('session'), payload));
+        persisted = true;
+      } catch (err) {
+        this.log(`保存登录态到系统凭据库失败: ${err.message}`);
+      }
+    }
+    this.#assertEpoch(epoch);
+    const entry = this.#installSession({ token: res.token, user, readyAt, expiresAt }, persisted);
+    this.log(`已登录 ${user}，有效期至 ${new Date(expiresAt).toISOString()}`);
+    const until = new Date(expiresAt).toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    Promise.resolve(this.notify({ title: 'JumpServer 已登录', message: `${user} 登录成功，有效期至 ${until}。期间 AI 连接各服务器不再需要输入。` })).catch(() => {});
+    return entry;
+  }
+
+  #installSession({ token, user, readyAt, expiresAt }, persisted) {
+    const entry = { token, user, readyAt, expiresAt, persisted, timer: null };
+    entry.timer = setTimeout(() => this.close(LOGIN_KEY, '到达有效期'), Math.max(0, expiresAt - this.now()));
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+    this.sessions.set(LOGIN_KEY, entry);
+    return entry;
+  }
+
+  /** 初始化：检查是否已托管密码，并在开启 persistSession 时恢复未过期的登录态。幂等。 */
+  async init() {
+    if (!this.#initPromise) {
+      const epoch = this.logoutEpoch;
+      this.#initPromise = (async () => {
+        await this.syncAuthStatus();
+        if (this.#usePersistSession() && epoch === this.logoutEpoch) {
+          await this.restoreSession();
+        }
+      })().catch((error) => {
+        this.#initPromise = null;
+        throw error;
+      });
+    }
+    return this.#initPromise;
+  }
+
+  /** 从系统凭据库恢复未过期登录态（按 baseUrl 与 user 严格匹配）。 */
+  async restoreSession() {
+    if (!this.#usePersistSession() || this.sessions.has(LOGIN_KEY)) return false;
+    const epoch = this.logoutEpoch;
+    const raw = await this.secretStore.get(this.#secretKey('session')).catch(() => null);
+    if (!raw || epoch !== this.logoutEpoch) return false;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      await this.clearPersistedSession();
+      return false;
+    }
+    if (
+      !parsed
+      || typeof parsed.token !== 'string'
+      || !parsed.token
+      || parsed.user !== this.config.user
+      || parsed.baseUrl !== this.config.jumpserver.baseUrl
+      || !Number.isFinite(parsed.expiresAt)
+    ) {
+      await this.clearPersistedSession();
+      return false;
+    }
+    const now = this.now();
+    const readyAt = Number.isFinite(parsed.readyAt) ? parsed.readyAt : now;
+    const expiresAt = Math.min(parsed.expiresAt, readyAt + this.config.ttlMs);
+    if (now >= expiresAt) {
+      await this.clearPersistedSession();
+      return false;
+    }
+    this.#installSession({ token: parsed.token, user: parsed.user, readyAt, expiresAt }, true);
+    this.log(`已从系统凭据库恢复登录态 ${parsed.user}，有效期至 ${new Date(expiresAt).toISOString()}`);
+    return true;
+  }
+
+  /** 取有效登录态；没有或已过期则弹窗登录（已存密码时仅弹 OTP，否则密码 + OTP）。并发调用共用同一次登录。 */
   async ensureLogin(context = null) {
+    const epoch = this.logoutEpoch;
+    if (this.secretStore?.available) await this.init();
+    this.#assertEpoch(epoch);
     const cur = this.sessions.get(LOGIN_KEY);
     if (cur && this.now() < cur.expiresAt) return cur;
     if (cur) this.close(LOGIN_KEY, '已到有效期');
@@ -183,18 +352,26 @@ export class SessionPool {
   }
 
   /**
-   * 弹窗登录：密码输错且剩余次数充足时，在弹窗里提示原因并让用户重输；其余失败弹出提示框告知用户。
-   * 用户主动取消不算失败，不弹提示。
+   * 弹窗登录：
+   *  - keychain-totp 且系统凭据库已有密码：静默提交密码，仅弹 1 个 TOTP 窗口；
+   *    若服务端报 password_failed（如刚改密），立即清除旧密码并降级为手动输入，绝不自动重放旧密码。
+   *  - 密码输错且剩余次数充足时，在弹窗里提示原因并让用户重输；其余失败弹出提示框告知用户。
+   *  - 用户主动取消不算失败，不弹提示。
    * @param {{asset: string, account: string, privileged?: boolean}|null} context 是谁触发的登录，写进弹窗
    */
   async #login(context) {
     const { user, ttlMs, pinentryPath } = this.config;
+    const useSaved = this.#useSavedPassword();
     const epoch = this.logoutEpoch;
-    const assertNotLoggedOut = () => { if (epoch !== this.logoutEpoch) throw new Error('登录期间已执行注销，本次登录已作废'); };
+    const assertNotLoggedOut = () => this.#assertEpoch(epoch);
     const title = `JumpServer 登录 - ${user}`;
     // 弹窗显示实际接收密码和动态码的 API 地址
     const host = new URL(this.config.jumpserver.baseUrl).host;
-    const dialog = (step, error) => ({ ...loginDialog({ user, host, ttlMs, step, context }), error, description: loginDescription({ user, host, ttlMs, step, context, error }) });
+    const dialog = (step, error) => ({
+      ...loginDialog({ user, host, ttlMs, step, context, savePassword: useSaved }),
+      error,
+      description: loginDescription({ user, host, ttlMs, step, context, error, savePassword: useSaved }),
+    });
     /** 弹窗超时时通知用户（窗口已消失，不能让人一头雾水），并给 AI 一个明确的原因 */
     const ask = async (fn, what, seconds) => {
       try {
@@ -205,45 +382,268 @@ export class SessionPool {
         throw Object.assign(new Error(`${what}窗口等待 ${minutes(seconds)}无人输入，已自动关闭，登录未完成`), { code: 'prompt_timeout' });
       }
     };
-    const getOtp = async ({ error }) => {
-      this.log(`等待人工输入 OTP: ${user}`);
-      const code = await ask(() => this.otpPrompt({ title, ...dialog('otp', error), okLabel: '验证', timeoutSec: OTP_PROMPT_SEC, pinentryPath }), '动态码', OTP_PROMPT_SEC);
-      if (!code) throw new Error('未输入 OTP（已取消），登录未完成');
-      return code;
+    const authenticate = async (password, step) => {
+      let suppliedOtp = false;
+      const result = await this.api.login(user, password, async ({ error }) => {
+        assertNotLoggedOut();
+        this.log(`等待人工输入 OTP: ${user}`);
+        const code = await ask(() => this.otpPrompt({ title, ...dialog(step, error), okLabel: '验证', timeoutSec: OTP_PROMPT_SEC, pinentryPath }), '动态码', OTP_PROMPT_SEC);
+        assertNotLoggedOut();
+        if (!code) throw new Error('未输入 OTP（已取消），登录未完成');
+        suppliedOtp = true;
+        return code;
+      });
+      if (useSaved && !suppliedOtp) throw new Error('JumpServer 未要求本次 OTP 验证，无法建立托管模式登录态');
+      return result;
     };
 
-    let res;
+    let res = null;
     let error = null;
-    for (let attempt = 1; ; attempt++) {
-      this.log(`等待人工输入密码: ${user}`);
-      const password = await ask(() => this.passwordPrompt({ title, ...dialog('password', error), okLabel: '登录', timeoutSec: PASSWORD_PROMPT_SEC, pinentryPath }), '密码', PASSWORD_PROMPT_SEC);
-      if (!password) throw new Error('未输入密码（已取消），登录未进行');
-      assertNotLoggedOut(); // 等待输入期间已注销：不再提交密码
+    let attemptOffset = 0;
+
+    if (useSaved) {
       try {
-        res = await this.api.login(user, password, getOtp); // 密码只在这一次调用里使用，之后不再保留
-        break;
+        res = await this.#withSavedPassword((password) => {
+          assertNotLoggedOut();
+          this.log(`使用系统凭据库中已保存的密码登录: ${user}`);
+          return authenticate(password, 'otp-only');
+        });
       } catch (e) {
+        assertNotLoggedOut();
         const left = e.remaining;
-        if (e.code === 'password_failed' && attempt < MAX_PASSWORD_ATTEMPTS && left != null && left >= MIN_REMAINING_FOR_RETRY) {
-          error = `密码不正确，还剩 ${left} 次机会。请重新输入。`;
-          continue;
+        if (e.code === 'password_failed' && left != null && left >= MIN_REMAINING_FOR_RETRY) {
+          attemptOffset = 1;
+          error = `系统凭据库中保存的密码已失效（可能已改密），已自动清除，还剩 ${left} 次机会。请输入新密码。`;
+        } else {
+          if (e.code !== 'prompt_timeout' && !/^未输入/.test(e.message)) {
+            await this.showError({ title: `JumpServer 登录失败 - ${user}`, message: failureMessage(e), pinentryPath });
+          }
+          throw e;
         }
-        if (e.code !== 'prompt_timeout' && !/^未输入/.test(e.message)) await this.showError({ title: `JumpServer 登录失败 - ${user}`, message: failureMessage(e), pinentryPath });
-        throw e;
+      }
+      assertNotLoggedOut();
+    }
+
+    if (!res) {
+      let enteredPassword = null;
+      for (let attempt = 1 + attemptOffset; ; attempt++) {
+        this.log(`等待人工输入密码: ${user}`);
+        const password = await ask(() => this.passwordPrompt({ title, ...dialog('password', error), okLabel: '登录', timeoutSec: PASSWORD_PROMPT_SEC, pinentryPath }), '密码', PASSWORD_PROMPT_SEC);
+        if (!password) throw new Error('未输入密码（已取消），登录未进行');
+        assertNotLoggedOut(); // 等待输入期间已注销：不再提交密码
+        try {
+          res = await authenticate(password, 'otp');
+          enteredPassword = password;
+          break;
+        } catch (e) {
+          const left = e.remaining;
+          if (e.code === 'password_failed' && attempt < MAX_PASSWORD_ATTEMPTS && left != null && left >= MIN_REMAINING_FOR_RETRY) {
+            error = `密码不正确，还剩 ${left} 次机会。请重新输入。`;
+            continue;
+          }
+          if (e.code !== 'prompt_timeout' && !/^未输入/.test(e.message)) await this.showError({ title: `JumpServer 登录失败 - ${user}`, message: failureMessage(e), pinentryPath });
+          throw e;
+        }
+      }
+      assertNotLoggedOut();
+      if (useSaved && enteredPassword) {
+        try {
+          await this.#withStore(async () => {
+            await this.secretStore.set(this.#secretKey('password'), enteredPassword);
+            await this.secretStore.del(this.#secretKey('password-attempt'));
+            this.hasSavedPasswordCached = true;
+          });
+          this.log(`已将登录密码加密保存到系统凭据库(${this.secretStore.backend}): ${user}`);
+        } catch (err) {
+          this.log(`保存登录密码到系统凭据库失败: ${err.message}`);
+        }
       }
     }
 
-    assertNotLoggedOut(); // 等待 MFA 或认证响应期间已注销：丢弃结果，不写入共享登录态
-    const readyAt = this.now();
-    const expiresAt = Math.min(readyAt + ttlMs, res.expiresAt ?? Infinity);
-    const entry = { token: res.token, user, readyAt, expiresAt, timer: null };
-    entry.timer = setTimeout(() => this.close(LOGIN_KEY, '到达有效期'), Math.max(0, expiresAt - readyAt));
-    if (typeof entry.timer.unref === 'function') entry.timer.unref();
-    this.sessions.set(LOGIN_KEY, entry);
-    this.log(`已登录 ${user}，有效期至 ${new Date(expiresAt).toISOString()}`);
-    const until = new Date(expiresAt).toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    Promise.resolve(this.notify({ title: 'JumpServer 已登录', message: `${user} 登录成功，有效期至 ${until}。期间 AI 连接各服务器不再需要输入。` })).catch(() => {});
-    return entry;
+    return this.#finalizeLogin(res, epoch);
+  }
+
+  #publicChallenge(ch) {
+    return {
+      status: 'otp_required',
+      challengeId: ch.id,
+      user: ch.user,
+      host: ch.host,
+      trigger: ch.context,
+      expiresAt: ch.expiresAt,
+      expiresInSec: Math.max(1, Math.round((ch.expiresAt - this.now()) / 1000)),
+      remainingAttempts: Math.max(0, MAX_OTP_ATTEMPTS - ch.attempts),
+    };
+  }
+
+  /**
+   * 发起两阶段 OTP 挑战（供 MCP Elicitation 填空卡片或手机端聊天回复使用）。
+   * 仅使用本机凭据库已托管的密码，绝不通过聊天或表单索要密码。
+   */
+  async beginOtpChallenge(context = null) {
+    const epoch = this.logoutEpoch;
+    if (this.secretStore?.available) await this.init();
+    this.#assertEpoch(epoch);
+    if (this.hasValidSession()) {
+      return { alreadyAuthenticated: true, sessionExpiresAt: this.sessions.get(LOGIN_KEY).expiresAt };
+    }
+    if (!this.#useSavedPassword()) {
+      return { status: 'no_saved_password', blocked: false };
+    }
+    // 复用未过期且未完成的现有挑战，避免并发调用重复消耗密码认证
+    for (const ch of this.challenges.values()) {
+      if (ch.epoch === this.logoutEpoch && this.now() < ch.expiresAt) {
+        if (context) ch.context = context;
+        return this.#publicChallenge(ch);
+      }
+      this.#dropChallenge(ch.id, '已过期或失效');
+    }
+    if (!this.#pendingChallenge) {
+      const p = this.#createOtpChallenge(context, epoch).finally(() => {
+        if (this.#pendingChallenge === p) this.#pendingChallenge = null;
+      });
+      this.#pendingChallenge = p;
+    }
+    return this.#pendingChallenge;
+  }
+
+  async #createOtpChallenge(context, epoch) {
+    const { user } = this.config;
+    const host = new URL(this.config.jumpserver.baseUrl).host;
+    let started = null;
+    try {
+      started = await this.#withSavedPassword(async (password) => {
+        this.#assertEpoch(epoch);
+        this.log(`使用系统凭据库中已保存的密码发起 OTP 挑战: ${user}`);
+        const res = await this.api.startMfaLogin(user, password);
+        if (!res.mfaRequired) throw new Error('JumpServer 未要求本次 OTP 验证，无法建立托管模式登录态');
+        return { ...res, password };
+      });
+    } catch (e) {
+      this.#assertEpoch(epoch);
+      if (e.code === 'password_failed') {
+        const left = e.remaining != null ? `（还剩 ${e.remaining} 次机会）` : '';
+        throw new Error(`系统凭据库中保存的密码已失效（可能已在 Web 改密），已自动清除${left}。请先在电脑终端执行 node src/cli.js auth save 更新密码后重试`);
+      }
+      throw e;
+    }
+    this.#assertEpoch(epoch);
+    if (!started) {
+      const blocked = await this.#withStore(async () =>
+        await this.secretStore.has(this.#secretKey('password'))
+        && await this.secretStore.has(this.#secretKey('password-attempt'))
+      ).catch(() => false);
+      return { status: 'no_saved_password', blocked };
+    }
+
+    const id = `ch_${randomBytes(6).toString('hex')}`;
+    const expiresAt = this.now() + CHALLENGE_TTL_MS;
+    const ch = {
+      id,
+      user,
+      host,
+      context,
+      jar: started.jar,
+      challengeUrl: started.challengeUrl,
+      password: started.password,
+      epoch,
+      attempts: 0,
+      expiresAt,
+      busy: false,
+      timer: null,
+    };
+    ch.timer = setTimeout(() => this.#dropChallenge(id, '已超时'), CHALLENGE_TTL_MS);
+    if (typeof ch.timer.unref === 'function') ch.timer.unref();
+    this.challenges.set(id, ch);
+    this.log(`已创建 OTP 挑战 ${id}（${user}），有效期 ${Math.round(CHALLENGE_TTL_MS / 1000)}s`);
+    return this.#publicChallenge(ch);
+  }
+
+  /** 提交 6-8 位一次性动态码完成两阶段登录；普通账号与特权账号共享同一登录态。 */
+  async completeOtpChallenge({ challengeId, code }) {
+    const cleanCode = String(code ?? '').trim();
+    if (!OTP_CODE_RE.test(cleanCode)) {
+      throw new Error('动态码格式无效，请输入 6-8 位数字');
+    }
+    const ch = this.challenges.get(challengeId);
+    if (!ch || ch.epoch !== this.logoutEpoch || this.now() >= ch.expiresAt) {
+      if (ch) this.#dropChallenge(challengeId, '已过期或已注销');
+      throw new Error('动态码挑战不存在或已过期，请重新执行命令发起验证');
+    }
+    if (ch.busy) throw new Error('该动态码挑战正在验证中，请勿重复提交');
+    ch.busy = true;
+    let res;
+    try {
+      res = await this.api.completeMfaLogin(ch.user, ch.password, { jar: ch.jar, challengeUrl: ch.challengeUrl }, cleanCode);
+    } catch (e) {
+      ch.busy = false;
+      ch.attempts++;
+      const left = MAX_OTP_ATTEMPTS - ch.attempts;
+      if (e.status === 400 && /^MFA 验证失败/.test(e.message) && left > 0 && this.now() < ch.expiresAt && ch.epoch === this.logoutEpoch) {
+        const detail = e.message.replace(/^MFA 验证失败:\s*/, '');
+        return {
+          authenticated: false,
+          retryable: true,
+          challengeId: ch.id,
+          remainingAttempts: left,
+          expiresInSec: Math.max(1, Math.round((ch.expiresAt - this.now()) / 1000)),
+          message: `动态码不正确（${detail}），还可重试 ${left} 次。请等待验证器刷新出新的动态码后再输入。`,
+        };
+      }
+      this.#dropChallenge(challengeId, '验证失败');
+      throw e;
+    }
+    const epoch = ch.epoch;
+    this.#dropChallenge(challengeId, '验证通过');
+    const entry = await this.#finalizeLogin(res, epoch);
+    return {
+      authenticated: true,
+      user: entry.user,
+      sessionExpiresAt: new Date(entry.expiresAt).toISOString(),
+      remainingMinutes: Math.max(0, Math.round((entry.expiresAt - this.now()) / 60_000)),
+    };
+  }
+
+  cancelOtpChallenge(challengeId) {
+    return { cancelled: this.#dropChallenge(challengeId, '已取消') };
+  }
+
+  async #withSavedPassword(authenticate) {
+    const marker = this.#secretKey('password-attempt');
+    const key = this.#secretKey('password');
+    const attemptId = randomUUID();
+    const claimed = await this.#withStore(async () => {
+      if (!await this.secretStore.has(key)) return false;
+      // 在提交前留下标记。进程中断或无法删除失效密码时，下次必须手输。
+      return this.secretStore.claim(marker, attemptId);
+    }).catch(() => false);
+    this.hasSavedPasswordCached = false;
+    if (!claimed) return null;
+
+    let rejected = false;
+    let saved;
+    try {
+      saved = await this.secretStore.get(key);
+      if (!saved) return null;
+      return await authenticate(saved);
+    } catch (error) {
+      rejected = error.code === 'password_failed';
+      if (rejected) this.hasSavedPasswordCached = false;
+      throw error;
+    } finally {
+      await this.#withStore(async () => {
+        const owner = await this.secretStore.get(marker);
+        if (owner == null && await this.secretStore.has(marker)) throw new Error('无法读取托管密码的尝试记录，已停止自动登录');
+        if (owner !== attemptId) return;
+        if (rejected) {
+          const current = await this.secretStore.get(key);
+          if (current == null && await this.secretStore.has(key)) throw new Error('无法确认失效的托管密码，已停止自动登录');
+          if (current === saved) await this.secretStore.del(key);
+        }
+        await this.secretStore.del(marker);
+        this.hasSavedPasswordCached = Boolean(saved && !rejected);
+      });
+    }
   }
 
   /** 资产名 → { assetId, alias }：alias 是申请连接令牌时 account 要用的账号别名。 */
@@ -334,6 +734,7 @@ export class SessionPool {
    * @returns {Promise<Awaited<ReturnType<typeof execOnce>> & {sessionExpiresAt: number}>}
    */
   async run(asset, account, command, timeoutMs) {
+    const epoch = this.logoutEpoch;
     let relogged = false;
     let refreshed = false;
     for (;;) {
@@ -344,7 +745,14 @@ export class SessionPool {
         const conn = await this.api.connectionToken(login.token, assetId, alias);
         client = await this.#openKoko(conn);
       } catch (e) {
-        if (e.code === 'unauthorized' && !relogged) { relogged = true; this.close(LOGIN_KEY, '登录态已失效'); continue; }
+        if (e.code === 'unauthorized') {
+          if (this.sessions.get(LOGIN_KEY) === login) {
+            this.close(LOGIN_KEY, '登录态已失效', { clearPersisted: false });
+            if (this.#usePersistSession()) await this.clearPersistedSession();
+          }
+          this.#assertEpoch(epoch);
+          if (!relogged) { relogged = true; continue; }
+        }
         if (e.code === 'perm_account_invalid' && !refreshed) { refreshed = true; this.assetCache.delete(asset.name); this.generation++; continue; }
         throw e;
       }
@@ -357,8 +765,11 @@ export class SessionPool {
     }
   }
 
-  /** 丢弃登录态；令牌是一次性的，不需要单独吊销。 */
-  close(key = LOGIN_KEY, reason = '手动注销') {
+  /** 丢弃登录态；令牌是一次性的，不需要单独吊销。clearPersisted=false 仅用于 broker 平滑换新或系统关机。 */
+  close(key = LOGIN_KEY, reason = '手动注销', { clearPersisted = true } = {}) {
+    if (clearPersisted && this.#usePersistSession()) {
+      this.clearPersistedSession().catch((err) => this.log(`清除持久化登录态失败: ${err.message}`));
+    }
     const entry = this.sessions.get(key);
     if (!entry) return false;
     clearTimeout(entry.timer);
@@ -369,10 +780,53 @@ export class SessionPool {
     return true;
   }
 
-  closeAll(reason) {
+  closeAll(reason, opts = {}) {
     this.logoutEpoch++; // 使进行中的登录作废；后续调用另起一次登录
     this.pending.delete(LOGIN_KEY);
-    return [...this.sessions.keys()].filter((k) => this.close(k, reason)).length;
+    this.#clearAllChallenges(reason ?? '注销');
+    return Number(this.close(LOGIN_KEY, reason, opts));
+  }
+
+  /** 确保系统凭据库中的持久化登录态已被删除（供 logout / stop 等待完成，避免竞态）。 */
+  async clearPersistedSession() {
+    if (!this.secretStore?.available) return false;
+    return this.#withStore(() => this.secretStore.del(this.#secretKey('session')));
+  }
+
+  /** 先使在途登录作废，再等待之前的凭据写入结束并清除持久化数据。 */
+  async logout({ clearPassword = false } = {}) {
+    const closed = this.closeAll('手动注销', { clearPersisted: false });
+    if (!clearPassword) {
+      await this.clearPersistedSession();
+      return { closed };
+    }
+    const deleted = this.secretStore?.available
+      ? await this.#withStore(() => clearStoredCredentials(this.secretStore, this.#secretKey('password')))
+      : { deletedPassword: false, deletedSession: false };
+    this.hasSavedPasswordCached = false;
+    return { closed, ...deleted };
+  }
+
+  /** 刷新是否已托管密码的标记（不读取密码内容），供 jms_list 实时展示 */
+  async syncAuthStatus() {
+    if (!this.#useSavedPassword()) {
+      this.hasSavedPasswordCached = false;
+      return;
+    }
+    this.hasSavedPasswordCached = await this.#withStore(async () =>
+      await this.secretStore.has(this.#secretKey('password')) &&
+      !await this.secretStore.has(this.#secretKey('password-attempt'))
+    ).catch(() => false);
+  }
+
+  authStatus() {
+    return {
+      mode: this.config.auth?.mode ?? 'keychain-totp',
+      persistSession: Boolean(this.config.auth?.persistSession),
+      otpChannel: this.config.auth?.otpChannel ?? 'auto',
+      secretStore: this.secretStore?.backend ?? 'none',
+      savedPassword: this.hasSavedPasswordCached,
+    };
   }
 
   status() {

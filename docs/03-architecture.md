@@ -18,8 +18,8 @@ flowchart TD
 
 - **jms-mcp**：每个 AI 会话启动一个 stdio 进程，只做转发。
 - **broker**：全机一个，保存 JumpServer 登录态，并替所有会话执行命令。首次调用时由 MCP 自动拉起，会话结束后继续运行；**没有登录态且空闲 10 分钟**后自动退出。
-- 代码或配置变化后，broker 在没有登录态时会被自动替换；有登录态时继续用旧的，`jms_list` 会给出提示。
-- 调试可设 `JMS_MCP_MODE=inprocess`，退回登录态随 MCP 进程生灭的模式（每个会话单独登录）。
+- 代码或资产配置变化时，如果入口和用户相同、当前登录态已成功持久化且没有在途请求，客户端可换新 broker。旧 broker 持有登录态而不满足换新条件时，`jms_list` 会给出提示，`jms_exec` 会拒绝执行。
+- 调试可设 `JMS_MCP_MODE=inprocess`。每个 MCP 进程单独登录，仅在内存中保存自己的令牌。此模式下 `jms_logout` 只注销当前进程。
 
 运行时文件在 `~/.jms-mcp/`（可用 `JMS_MCP_RUNTIME_DIR` 覆盖）：
 
@@ -29,6 +29,7 @@ flowchart TD
 | `broker.sock` | macOS 的本机通信端点；路径过长时回退到 `/tmp/jms-mcp-<uid>/` |
 | `broker.token` | 本机通信令牌，仅本人可读 |
 | `broker.log` | broker 日志：登录、结束及原因，不含密码、OTP 和令牌 |
+| `secrets/*.dpapi` | Windows 当前用户的 DPAPI 加密记录。macOS 使用系统 Keychain |
 
 Windows 用命名管道 `\\.\pipe\jms-mcp-<用户名>-<哈希>`，不生成 `broker.sock`。配置路径可用 `JMS_MCP_CONFIG` 覆盖。
 
@@ -53,14 +54,19 @@ sequenceDiagram
 
 ## 多久输一次密码和动态码
 
-**每个登录态输一次**，本机所有 AI 会话共享；有效期内连接任何资产、账号都不再弹窗。登录态在这些情况下结束，之后下一次调用会重新弹窗：
+- 默认 `keychain-totp` 模式会在首次登录成功后将密码保存到本机系统凭据库。后续使用已托管密码时，JumpServer 必须要求并通过本次 TOTP 验证，客户端才接受新的登录态。
+- 如果 JumpServer 拒绝已托管密码，客户端会停用该密码并尝试删除。只有服务端明确报告至少还有 3 次机会，客户端才在本次登录中提示输入新密码。
+- 自动提交前，客户端会在凭据库中记录本次尝试，防止多个进程同时提交同一份已存密码。进程中断或删除失效密码失败后，下一次登录需要手输密码。也可用 `auth save` 更新密码并清除标记。
+- broker 默认启用 `persistSession`。令牌成功写入凭据库后，同一入口和用户可以在原有效期内恢复登录。持久化失败时，已经取得的登录态仍可在当前 broker 中使用。
+
+登录态在这些情况下结束，之后下一次调用会重新弹窗（已存密码时仅弹 1 个 TOTP 窗口）：
 
 | 情况 | 说明 |
 |---|---|
 | 达到有效期 | 取 `ttlHours` 与 JumpServer 返回的过期时间中较早的，最长 24 小时 |
-| `jms_logout` / `cli.js stop` | 主动收回 |
-| JumpServer 判登录态失效 | 例如管理员强制下线、修改密码 |
-| broker 退出 | 登录态只在 broker 内存里，broker 退出就丢失 |
+| `jms_logout` / `cli.js stop` | 主动收回（同步清除内存与系统凭据库中的持久化登录态，保留托管密码；要一并清密码用 `cli.js auth clear`） |
+| JumpServer 判登录态失效（401） | 例如管理员强制下线、修改密码；自动清除旧持久化登录态并重新登录 |
+| 关闭 `persistSession` 后 broker 退出 | `auth.persistSession: false` 时登录态仅在内存里。`interactive` 默认采用此设置 |
 
 因为不再保持长连接，网络波动、电脑睡眠或网络隧道重建**不会**让登录态失效：只会让当前那一条命令失败，网络恢复后再执行即可。
 
@@ -78,8 +84,8 @@ sequenceDiagram
 
 | 设计 | 说明 |
 |---|---|
-| 密码与动态码只经弹窗 | Windows 用 Git for Windows 的 `pinentry-w32`，macOS 用系统 `osascript` 隐藏输入框；不返回给 AI、不写日志、不落盘 |
-| 密码用后即丢 | 密码只用于登录那一次 API 调用，登录态里不保留；保存的只有登录令牌，仅在 broker 内存里 |
+| 密码与动态码 | 用户通过本机弹窗输入机密。MCP 工具不接收或返回登录密码和动态码。动态码仅用于本次认证 |
+| 本机保存的凭据 | `keychain-totp` 托管登录密码，`interactive` 每次手输密码。broker 通过 `auth.persistSession` 单独控制令牌存储。成功注销会清除已保存的令牌，`auth clear` 同时清除已保存的密码 |
 | 弹窗说明来意 | 标题和正文写明 JumpServer 用户、是哪个资产与账号触发了登录、为什么要输入密码、密码如何处理、有效期；用户看到意料之外的弹窗时可以拒绝输入 |
 | 输错必让用户知道 | 密码或动态码输错时，弹窗里用「⚠️」写明原因与剩余次数并让用户重输；密码最多输 3 次，剩余次数低于 3 时不再当场重输；其余失败弹出提示框。用户主动取消不弹提示 |
 | 特殊字符原样处理 | 密码经弹窗的标准输出传回、以 JSON 原样提交，引号、反斜杠、`%`、`$`、反引号、中文和首尾空格都不转义、不裁剪；弹窗正文里的文字另做 AppleScript 与 Assuan 转义 |
@@ -110,10 +116,11 @@ timeout -k 5 <timeout_sec> bash -c '<原命令>'
 | 文件 | 职责 |
 |---|---|
 | `src/cli.js` | 入口：无参数启动 MCP；子命令 `broker`、`status`、`stop` |
-| `src/index.js` | MCP 服务，注册 `jms_list`、`jms_exec`、`jms_logout` |
+| `src/index.js` | MCP 服务，注册 `jms_list`、`jms_exec`、`jms_verify_otp`、`jms_logout` 及 MCP Elicitation 适配 |
 | `src/broker.js` | 常驻进程，监听本机 IPC，持有登录态 |
 | `src/ipc.js` | 本机通信：端点、令牌、请求、拉起与替换 broker |
-| `src/session.js` | 登录态管理、一次性令牌连 KoKo、命令执行与超时 |
+| `src/session.js` | 登录态管理、系统凭据库托管密码与持久化恢复、一次性令牌连 KoKo、命令执行与超时 |
+| `src/secret-store.js` | 跨平台系统凭据库抽象（Windows DPAPI / macOS Keychain），不落明文、不经 argv 传密 |
 | `src/jumpserver.js` | JumpServer API 客户端：登录、查授权、申请连接令牌 |
 | `src/service.js` | 业务逻辑：资产与账号校验、主机名核对、远端超时包装 |
 | `src/config.js` | 读取并校验配置 |
