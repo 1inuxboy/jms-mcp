@@ -30,13 +30,9 @@ export function supportsFormElicitation(server) {
 
 function elicitationMessage(challenge, error = null) {
   const t = challenge.trigger;
-  const who = t ? `触发操作：${t.asset} / ${t.account}${t.privileged ? '（特权账号）' : ''}` : null;
-  return [
-    error ? `⚠️ ${error}` : null,
-    `JumpServer MFA 验证（${challenge.user}@${challenge.host}）`,
-    who,
-    `已使用本机系统凭据库中的登录密码，请输入验证器 App 中当前的 6 位动态码（${challenge.expiresInSec} 秒内有效）。`,
-  ].filter(Boolean).join('\n');
+  const target = t ? `${t.asset} / ${t.account}${t.privileged ? '（特权）' : ''}` : challenge.host;
+  const line = `JumpServer MFA · ${target} · ${challenge.user}（${challenge.expiresInSec}s 内有效）`;
+  return error ? `⚠️ ${error}\n${line}` : line;
 }
 
 /**
@@ -62,7 +58,7 @@ export async function tryElicitOtp(server, backend, challenge, { now = Date.now,
             otp_code: {
               type: 'string',
               title: '6 位 MFA 动态码',
-              description: '验证器 App 中当前的 6-8 位一次性动态码（仅本次使用）',
+              description: '输入 6 位动态码（已自动使用本机保存的密码）',
               minLength: 6,
               maxLength: 8,
             },
