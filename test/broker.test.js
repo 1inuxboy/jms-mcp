@@ -6,11 +6,11 @@ import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startBroker } from '../src/broker.js';
-import { buildId, endpoint, ensureBroker, request, spawnBroker, tokenPath } from '../src/ipc.js';
-import { CHALLENGE_IPC_OVERHEAD_MS, brokerBackend, inprocessBackend } from '../src/index.js';
+import { buildId, endpoint, ensureBroker, lineReader, request, spawnBroker, tokenPath } from '../src/ipc.js';
+import { CHALLENGE_IPC_OVERHEAD_MS, brokerBackend, buildServer, inprocessBackend } from '../src/index.js';
 import { authLogin } from '../src/auth-login.js';
 import { authIdentityOf } from '../src/config.js';
-import { createMemorySecretStore } from '../src/secret-store.js';
+import { acquireSessionFenceState, createMemorySecretStore } from '../src/secret-store.js';
 import { JmsService } from '../src/service.js';
 import { LOGIN_BUDGET_MS } from '../src/session.js';
 import { RAW, makePool } from './helpers.js';
@@ -397,7 +397,12 @@ test('常驻 broker：内存无 session 时自动懒加载外部 auth login 新�
   // 4. list 也能看到外部登录态，即使在内存中旧登录态已过期后外部重新 auth login
   now += config.ttlMs + 10_000; // 原内存登录态到达有效期
   const sessKey = { baseUrl: 'https://koko.test', user: 'alice', kind: 'session' };
+  const extFence = await acquireSessionFenceState(secretStore, sessKey);
   await secretStore.set(sessKey, JSON.stringify({
+    sessionId: 'sess-ext-lazy-2',
+    sessionVersion: 2,
+    fenceId: extFence.fenceId,
+    revokeGen: extFence.revokeGen,
     token: 'fresh-external-token',
     user: 'alice',
     baseUrl: 'https://koko.test',
@@ -530,7 +535,7 @@ test('P1-3：命令已向远端下发后超时或断开时明确返回结果未�
     (e) => (e.code === 'ETIMEDOUT' || e.code === 'timeout')
       && e.dispatched === true
       && e.uncertain === true
-      && /命令可能已发出，执行结果未知，请勿盲目重试非幂等操作/.test(e.message),
+      && /命令可能已下发，执行结果未知，请先核实再重试（切勿盲目重试非幂等操作）/.test(e.message),
   );
   await sleep(30);
   assert.ok(clients.at(-1).execs.some((c) => c.includes('non-idempotent-op')));
@@ -555,7 +560,7 @@ test('P1-3：命令已向远端下发后超时或断开时明确返回结果未�
     (e) => e.code === 'EBROKERCLOSED'
       && e.dispatched === true
       && e.uncertain === true
-      && /命令可能已发出，执行结果未知，请勿盲目重试非幂等操作/.test(e.message),
+      && /命令可能已下发，执行结果未知，请先核实再重试（切勿盲目重试非幂等操作）/.test(e.message),
   );
 });
 
@@ -580,8 +585,17 @@ test('P2-2：broker 错误码白名单透传安全错误码，非白名单内部
   await store.set({ baseUrl: 'https://koko.test', user: 'alice', kind: 'password' }, 'pw-saved');
   const origRun = pool.run.bind(pool);
   pool.run = async () => { throw Object.assign(new Error('JumpServer 登录态已失效（401）'), { code: 'unauthorized' }); };
+  const fence22 = await acquireSessionFenceState(store, { baseUrl: 'https://koko.test', user: 'alice' });
   await store.set({ baseUrl: 'https://koko.test', user: 'alice', kind: 'session' }, JSON.stringify({
-    token: 't1', user: 'alice', baseUrl: 'https://koko.test', readyAt: Date.now(), expiresAt: Date.now() + 60_000,
+    sessionId: 'sess-p22-1',
+    sessionVersion: 1,
+    fenceId: fence22.fenceId,
+    revokeGen: fence22.revokeGen,
+    token: 't1',
+    user: 'alice',
+    baseUrl: 'https://koko.test',
+    readyAt: Date.now(),
+    expiresAt: Date.now() + 60_000,
   }));
   await assert.rejects(
     request('exec', { asset: 'web-1', command: 'id' }, { dir, options: { otpMode: 'challenge' } }),
@@ -613,4 +627,111 @@ test('P2-2：broker 错误码白名单透传安全错误码，非白名单内部
     (e) => e.code === 'EBROKER' && !String(e.message).includes('secretInternalFrame'),
   );
   svc.exec = origExec;
+});
+
+test('P1-3（R2）：dispatched 通知丢失与通知到达前断连/超时均向上层返回执行结果未知文案', async (t) => {
+  const EXPECTED_RE = /命令可能已下发，执行结果未知，请先核实再重试（切勿盲目重试非幂等操作）/;
+
+  // 1. 异步 { event: 'dispatched' } 通知丢失（broker 返回失败但未确认 dispatched:false，或未发通知即断开）
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'jms-p13-lost-'));
+    writeFileSync(tokenPath(dir), 'tok');
+    let mode = 'omit-dispatched-flag';
+    const sockets = new Set();
+    const srv = createServer((sock) => {
+      sockets.add(sock);
+      sock.on('error', () => {});
+      sock.on('close', () => sockets.delete(sock));
+      sock.on('data', lineReader(() => {
+        if (mode === 'omit-dispatched-flag') {
+          sock.end(JSON.stringify({ ok: false, code: 'EBROKER', error: '远端执行状态不明' }) + '\n');
+        } else if (mode === 'drop-and-close') {
+          sock.destroy();
+        }
+      }));
+    });
+    srv.listen(endpoint(dir));
+    await once(srv, 'listening');
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (srv.listening) await new Promise((r) => srv.close(r));
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const backend = brokerBackend({
+      cfgPath: '/nonexistent',
+      ensure: async () => ({ buildId: 'b1', otpChannel: 'chat' }),
+      call: (op, args, opts) => request(op, args, { ...opts, dir }),
+    });
+    const mcpServer = buildServer(backend);
+    const callTool = (args) => mcpServer._registeredTools.jms_exec.handler(args, {});
+
+    // 1a. broker 丢失 dispatched 标记且未返回 dispatched: false
+    await assert.rejects(
+      request('exec', { asset: 'web-1', command: 'touch /tmp/x' }, { dir, timeoutMs: 300 }),
+      (e) => e.dispatched === true && e.uncertain === true && EXPECTED_RE.test(e.message),
+    );
+    const toolRes1 = await callTool({ asset: 'web-1', command: 'touch /tmp/x' });
+    assert.equal(toolRes1.isError, true);
+    assert.match(toolRes1.content[0].text, EXPECTED_RE);
+
+    // 1b. 通知到达前即断开连接（EBROKERCLOSED）
+    mode = 'drop-and-close';
+    await assert.rejects(
+      request('exec', { asset: 'web-1', command: 'touch /tmp/x' }, { dir, timeoutMs: 300 }),
+      (e) => e.code === 'EBROKERCLOSED' && e.dispatched === true && e.uncertain === true && EXPECTED_RE.test(e.message),
+    );
+    const toolRes2 = await callTool({ asset: 'web-1', command: 'touch /tmp/x' });
+    assert.equal(toolRes2.isError, true);
+    assert.match(toolRes2.content[0].text, EXPECTED_RE);
+  }
+
+  // 2. 通知到达前即发生响应超时（ETIMEDOUT）vs 明确返回 dispatched: false（不提示结果未知）
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'jms-p13-tmo-'));
+    writeFileSync(tokenPath(dir), 'tok');
+    let mode = 'hang';
+    const sockets = new Set();
+    const srv = createServer((sock) => {
+      sockets.add(sock);
+      sock.on('error', () => {});
+      sock.on('close', () => sockets.delete(sock));
+      sock.on('data', lineReader(() => {
+        if (mode === 'confirmed-not-dispatched') {
+          sock.end(JSON.stringify({ ok: false, code: 'unauthorized', error: '尚未登录，未向远端下发', dispatched: false }) + '\n');
+        }
+        // mode === 'hang': 不发 { event: 'dispatched' } 也不响应，触发客户端超时
+      }));
+    });
+    srv.listen(endpoint(dir));
+    await once(srv, 'listening');
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (srv.listening) await new Promise((r) => srv.close(r));
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const backend = brokerBackend({
+      cfgPath: '/nonexistent',
+      ensure: async () => ({ buildId: 'b1', otpChannel: 'chat' }),
+      call: (op, args, opts) => request(op, args, { ...opts, dir, timeoutMs: 40, deadlineAt: Date.now() + 40 }),
+    });
+    const mcpServer = buildServer(backend);
+    const callTool = (args) => mcpServer._registeredTools.jms_exec.handler(args, {});
+
+    await assert.rejects(
+      request('exec', { asset: 'web-1', command: 'systemctl restart app' }, { dir, timeoutMs: 40 }),
+      (e) => e.code === 'ETIMEDOUT' && e.dispatched === true && e.uncertain === true && EXPECTED_RE.test(e.message),
+    );
+    const toolTimeoutRes = await callTool({ asset: 'web-1', command: 'systemctl restart app' });
+    assert.equal(toolTimeoutRes.isError, true);
+    assert.match(toolTimeoutRes.content[0].text, EXPECTED_RE);
+
+    // 确认 broker 明确返回 dispatched: false 时，不误报结果未知
+    mode = 'confirmed-not-dispatched';
+    const toolNotDispatched = await callTool({ asset: 'web-1', command: 'systemctl restart app' });
+    assert.equal(toolNotDispatched.isError, true);
+    assert.match(toolNotDispatched.content[0].text, /未向远端下发/);
+    assert.doesNotMatch(toolNotDispatched.content[0].text, EXPECTED_RE);
+  }
 });

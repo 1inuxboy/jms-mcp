@@ -12,6 +12,7 @@ import {
   decodeSecretValue,
   encodeSecretValue,
   secretSlot,
+  withFileLock,
 } from '../src/secret-store.js';
 
 const NASTY = 'p@ss"w\\o\'rd%&;$`!#中文 空格 \n第二行';
@@ -224,4 +225,53 @@ test('Memory 与 Unavailable 凭据库行为', async () => {
   await assert.rejects(none.claim(KEY_ATTEMPT, 'first'), /不支持系统凭据库/);
 
   assert.equal(createSecretStore({ platform: 'linux' }).available, false);
+});
+
+test('withFileLock：跨调用互斥串行执行，支持陈旧锁超时回收且隔离于测试临时目录', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'jms-lock-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const trace = [];
+  let active = 0;
+  let maxConcurrent = 0;
+  let releaseFirst;
+  const firstEntered = new Promise((r) => { releaseFirst = r; });
+
+  let openGate;
+  const holdFirst = new Promise((r) => { openGate = r; });
+
+  const p1 = withFileLock(dir, KEY_SESS, async () => {
+    active++;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    trace.push('first:enter');
+    releaseFirst();
+    await holdFirst;
+    trace.push('first:exit');
+    active--;
+  });
+
+  await firstEntered;
+  const p2 = withFileLock(dir, KEY_SESS, async () => {
+    active++;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    trace.push('second:enter');
+    trace.push('second:exit');
+    active--;
+  });
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(trace, ['first:enter']);
+  openGate();
+  await Promise.all([p1, p2]);
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(trace, ['first:enter', 'first:exit', 'second:enter', 'second:exit']);
+
+  // 陈旧锁超时回收：模拟已崩溃进程遗留的过期锁文件，新调用可在 staleMs 后自动接管
+  const lockFiles = readdirSync(join(dir, 'locks'));
+  assert.equal(lockFiles.length, 0);
+  const { hash } = secretSlot({ baseUrl: KEY_SESS.baseUrl, user: KEY_SESS.user, kind: 'session-lock' });
+  writeFileSync(join(dir, 'locks', `${hash}.lock`), JSON.stringify({ ownerId: 'dead-owner', pid: 999999, createdAt: Date.now() - 5000 }));
+  const reclaimed = await withFileLock(dir, KEY_SESS, async () => 'acquired', { staleMs: 40, retryMs: 10, timeoutMs: 2000 });
+  assert.equal(reclaimed, 'acquired');
+  assert.equal(readdirSync(join(dir, 'locks')).length, 0);
 });

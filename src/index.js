@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { configPath, loadConfig } from './config.js';
-import { ensureBroker, request } from './ipc.js';
+import { ensureBroker, formatUncertainExecMessage, request } from './ipc.js';
 import { DEFAULT_TIMEOUT_SEC, JmsService, MAX_TIMEOUT_SEC } from './service.js';
 import { LOGIN_BUDGET_MS, SessionPool } from './session.js';
 
@@ -138,7 +138,19 @@ export function brokerBackend({ cfgPath = configPath(), ensure = ensureBroker, c
         deadlineAt: opts.deadlineAt ?? (now() + timeoutMs),
         ...(otpMode !== 'prompt' ? { options: { otpMode } } : {}),
       };
-      return call('exec', args, callOpts);
+      try {
+        return await call('exec', args, callOpts);
+      } catch (e) {
+        if (e?.dispatched !== false && !['ENOENT', 'ECONNREFUSED'].includes(e?.code)) {
+          throw Object.assign(new Error(formatUncertainExecMessage(e?.message)), {
+            ...(e?.code ? { code: e.code } : {}),
+            ...(e?.cause ? { cause: e.cause } : {}),
+            dispatched: true,
+            uncertain: true,
+          });
+        }
+        throw e;
+      }
     },
     verifyOtp: async (args) => {
       const hello = await ready();
@@ -198,7 +210,10 @@ export function buildServer(backend, { now = Date.now, autoDeclineMs = AUTO_DECL
       }
       return text(first);
     } catch (e) {
-      return errorText(e.message);
+      const msg = (e?.uncertain || e?.dispatched === true)
+        ? formatUncertainExecMessage(e?.message)
+        : e.message;
+      return errorText(msg);
     }
   });
 

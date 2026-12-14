@@ -8,7 +8,7 @@ import { normalizeConfig } from '../src/config.js';
 import { brokerBackend, buildServer, supportsFormElicitation, tryElicitOtp } from '../src/index.js';
 import { ensureBroker, request } from '../src/ipc.js';
 import { JumpServerApi } from '../src/jumpserver.js';
-import { createMemorySecretStore } from '../src/secret-store.js';
+import { acquireSessionFenceState, createMemorySecretStore } from '../src/secret-store.js';
 import { JmsService } from '../src/service.js';
 import { CHALLENGE_TTL_MS } from '../src/session.js';
 import { RAW, makePool } from './helpers.js';
@@ -316,7 +316,12 @@ test('P0 防穿透：otpMode=challenge + otpChannel=auto 遇无密、防重放�
     await store.set(PW_KEY, 'pw-saved');
     const sessKey = { ...PW_KEY, kind: 'session' };
     const now = 1_000_000;
+    const fence = await acquireSessionFenceState(store, PW_KEY);
     await store.set(sessKey, JSON.stringify({
+      sessionId: 'sess-otp-1',
+      sessionVersion: 1,
+      fenceId: fence.fenceId,
+      revokeGen: fence.revokeGen,
       token: 'stale-token',
       user: 'alice',
       baseUrl: 'https://koko.test',

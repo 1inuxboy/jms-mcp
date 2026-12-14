@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { authIdentityOf, normalizeConfig } from '../src/config.js';
 import { endpoint, lineReader } from '../src/ipc.js';
-import { createMacKeychainStore, createWindowsDpapiStore, secretSlot } from '../src/secret-store.js';
+import { acquireSessionFenceState, createMacKeychainStore, createWindowsDpapiStore, revokePersistedSession, secretSlot } from '../src/secret-store.js';
 
 const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const exec = promisify(execFile);
@@ -194,7 +194,7 @@ function setup(t, { platform = process.platform } = {}) {
     env, timeout: 5000, windowsHide: true,
   });
   const dpapiStore = () => createWindowsDpapiStore({ dir, exec: mockDpapiExec });
-  const keychainStore = () => createMacKeychainStore({ exec: createMockSecurityExec(keychainFile) });
+  const keychainStore = () => createMacKeychainStore({ dir, exec: createMockSecurityExec(keychainFile) });
   return { dir, path, keychainFile, run, dpapiStore, keychainStore };
 }
 
@@ -340,20 +340,59 @@ test('CLI auth login：win32 与 darwin 模拟下已有有效持久化登录态�
     const now = Date.now();
     const expiresAt = now + 3600_000;
     const keyBase = { baseUrl: config.jumpserver.baseUrl, user: config.user };
-    await store.set({ ...keyBase, kind: 'session-fence' }, 'fence-cli-1');
+    const fence = await acquireSessionFenceState(store, keyBase);
     await store.set(
       { ...keyBase, kind: 'session' },
-      JSON.stringify({ sessionId: 'sess-cli-1', fenceId: 'fence-cli-1', token: 'fixture-token', user: config.user, baseUrl: config.jumpserver.baseUrl, readyAt: now, expiresAt }),
+      JSON.stringify({
+        sessionId: 'sess-cli-1',
+        sessionVersion: 1,
+        fenceId: fence.fenceId,
+        revokeGen: fence.revokeGen,
+        token: 'fixture-token',
+        user: config.user,
+        baseUrl: config.jumpserver.baseUrl,
+        readyAt: now,
+        expiresAt,
+      }),
     );
     const res = await run('auth', 'login');
     assert.match(res.stdout, /无需重新登录/);
     assert.match(res.stdout, new RegExp(backend));
     assert.doesNotMatch(res.stdout, /fixture-token/);
 
-    // 已撤销 fence 的残留记录不会被 auth status 误报为有效，也不会让 auth login 短路
-    await store.del({ ...keyBase, kind: 'session-fence' });
-    const status = JSON.parse((await run('auth', 'status')).stdout);
-    assert.equal(status.savedSession, null);
+    // 已撤销 fence（升级 revokeGen）后，旧代会话即便残留也不被 auth status / auth login 采信
+    await revokePersistedSession(store, keyBase);
+    await store.set(
+      { ...keyBase, kind: 'session' },
+      JSON.stringify({
+        sessionId: 'sess-cli-1',
+        sessionVersion: 1,
+        fenceId: fence.fenceId,
+        revokeGen: fence.revokeGen,
+        token: 'fixture-token',
+        user: config.user,
+        baseUrl: config.jumpserver.baseUrl,
+        readyAt: now,
+        expiresAt,
+      }),
+    );
+    const statusRevoked = JSON.parse((await run('auth', 'status')).stdout);
+    assert.equal(statusRevoked.savedSession, null);
+    await assert.rejects(run('auth', 'login'), { code: 1, stderr: /未找到.*auth save/ });
+
+    // 旧版无 fenceId / revokeGen 的残留会话也严禁被 auth status 或 auth login 接受
+    await store.set(
+      { ...keyBase, kind: 'session' },
+      JSON.stringify({
+        token: 'legacy-token',
+        user: config.user,
+        baseUrl: config.jumpserver.baseUrl,
+        readyAt: now,
+        expiresAt,
+      }),
+    );
+    const statusLegacy = JSON.parse((await run('auth', 'status')).stdout);
+    assert.equal(statusLegacy.savedSession, null);
     await assert.rejects(run('auth', 'login'), { code: 1, stderr: /未找到.*auth save/ });
   }
 });

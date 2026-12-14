@@ -80,63 +80,94 @@ export function lineReader(onMessage) {
   };
 }
 
-const UNCERTAIN_EXEC_MSG = '命令可能已发出，执行结果未知，请勿盲目重试非幂等操作';
+export const UNCERTAIN_EXEC_MSG = '命令可能已下发，执行结果未知，请先核实再重试（切勿盲目重试非幂等操作）';
+
+export function formatUncertainExecMessage(baseMsg) {
+  const base = String(baseMsg || '远程命令执行异常');
+  if (base.includes(UNCERTAIN_EXEC_MSG)) return base;
+  return `${base}（${UNCERTAIN_EXEC_MSG}）`;
+}
 
 /** 发一个请求，等一个响应。连接失败时 error.code 为 ENOENT/ECONNREFUSED 等。 */
 export function request(op, args = {}, { dir = runtimeDir(), timeoutMs = 30_000, deadlineAt, expectedBuildId, options, now = Date.now } = {}) {
   return new Promise((resolve, reject) => {
+    const isExec = op === 'exec';
     const effectiveDeadlineAt = Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
     const waitMs = Number.isFinite(deadlineAt) ? Math.max(1, Math.min(timeoutMs, deadlineAt - now())) : timeoutMs;
+    const ipcSlackMs = isExec ? Math.min(200, Math.max(25, Math.round(waitMs * 0.4))) : 0;
     const sock = connect(endpoint(dir));
     let settled = false;
-    let dispatched = false;
+    let requestSent = false;
+    let sawDispatched = false;
+    const isUncertainNow = () => isExec && (requestSent || sawDispatched);
     const done = (fn, v) => { if (!settled) { settled = true; clearTimeout(timer); sock.destroy(); fn(v); } };
     const timer = setTimeout(() => {
       const base = `broker 响应超时（${Math.round(waitMs / 1000)}s）`;
-      const msg = dispatched ? `${base}：${UNCERTAIN_EXEC_MSG}` : base;
+      const uncertain = isUncertainNow();
+      const msg = uncertain ? `${base}：${UNCERTAIN_EXEC_MSG}` : base;
       done(reject, Object.assign(new Error(msg), {
         code: 'ETIMEDOUT',
-        dispatched,
-        ...(dispatched ? { uncertain: true } : {}),
+        ...(isExec ? { dispatched: uncertain } : { dispatched: false }),
+        ...(uncertain ? { uncertain: true } : {}),
       }));
-    }, waitMs);
-    sock.on('error', (e) => done(reject, Object.assign(e, dispatched ? { dispatched: true, uncertain: true } : {})));
+    }, waitMs + ipcSlackMs);
+    sock.on('error', (e) => {
+      if (isUncertainNow()) {
+        return done(reject, Object.assign(
+          new Error(`broker 连接异常（${e.message || e.code || 'unknown'}）：${UNCERTAIN_EXEC_MSG}`),
+          { code: e.code || 'EBROKER', cause: e, dispatched: true, uncertain: true },
+        ));
+      }
+      return done(reject, isExec ? Object.assign(e, { dispatched: false }) : e);
+    });
     sock.on('close', () => {
-      const msg = dispatched ? `broker 意外断开：${UNCERTAIN_EXEC_MSG}` : 'broker 意外断开';
+      const uncertain = isUncertainNow();
+      const msg = uncertain ? `broker 意外断开：${UNCERTAIN_EXEC_MSG}` : 'broker 意外断开';
       done(reject, Object.assign(new Error(msg), {
         code: 'EBROKERCLOSED',
-        dispatched,
-        ...(dispatched ? { uncertain: true } : {}),
+        dispatched: uncertain,
+        ...(uncertain ? { uncertain: true } : {}),
       }));
     });
     sock.on('data', lineReader((line) => {
       let msg;
-      try { msg = JSON.parse(line); } catch { return done(reject, new Error('broker 返回了无法解析的数据')); }
+      try { msg = JSON.parse(line); } catch {
+        const uncertain = isUncertainNow();
+        const errMsg = uncertain ? `broker 返回了无法解析的数据：${UNCERTAIN_EXEC_MSG}` : 'broker 返回了无法解析的数据';
+        return done(reject, Object.assign(new Error(errMsg), {
+          code: 'EBROKER',
+          ...(isExec ? { dispatched: uncertain } : {}),
+          ...(uncertain ? { uncertain: true } : {}),
+        }));
+      }
       if (msg?.event === 'dispatched') {
-        dispatched = true;
+        sawDispatched = true;
         return;
       }
       if (msg.ok) done(resolve, msg.result);
       else {
-        const isDispatched = Boolean(msg.dispatched || dispatched);
-        const errMsg = isDispatched && !String(msg.error ?? '').includes('执行结果未知')
-          ? `${msg.error}（${UNCERTAIN_EXEC_MSG}）`
-          : msg.error;
+        const confirmedNotDispatched = isExec && msg.dispatched === false && !sawDispatched;
+        const uncertain = isExec ? !confirmedNotDispatched : Boolean(msg.dispatched || sawDispatched);
+        const errMsg = uncertain ? formatUncertainExecMessage(msg.error) : msg.error;
         done(reject, Object.assign(new Error(errMsg), {
           code: msg.code || 'EBROKER',
-          dispatched: isDispatched,
-          ...(isDispatched ? { uncertain: true } : {}),
+          dispatched: isExec ? !confirmedNotDispatched : Boolean(msg.dispatched || sawDispatched),
+          ...(uncertain ? { uncertain: true } : {}),
         }));
       }
     }));
-    sock.on('connect', () => sock.write(JSON.stringify({
-      token: readToken(dir),
-      op,
-      args,
-      expectedBuildId,
-      deadlineAt: effectiveDeadlineAt,
-      ...(options ? { options } : {}),
-    }) + '\n'));
+    sock.on('connect', () => {
+      const payload = JSON.stringify({
+        token: readToken(dir),
+        op,
+        args,
+        expectedBuildId,
+        deadlineAt: effectiveDeadlineAt,
+        ...(options ? { options } : {}),
+      }) + '\n';
+      requestSent = true;
+      sock.write(payload);
+    });
   });
 }
 

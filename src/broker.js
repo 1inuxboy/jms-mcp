@@ -4,7 +4,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer, connect } from 'node:net';
 import { rmSync } from 'node:fs';
 import { authIdentityOf, configPath as defaultConfigPath, loadConfigSnapshot } from './config.js';
-import { buildId, endpoint, ensureRuntimeDir, lineReader, newToken, runtimeDir, tokenPath, writeToken } from './ipc.js';
+import { buildId, endpoint, ensureRuntimeDir, formatUncertainExecMessage, lineReader, newToken, runtimeDir, tokenPath, writeToken } from './ipc.js';
 import { createSecretStore } from './secret-store.js';
 import { JmsService } from './service.js';
 import { SessionPool } from './session.js';
@@ -88,11 +88,12 @@ export async function startBroker(opts = {}) {
   let stopping = false;
 
   const handle = async (msg, reqCtx = {}) => {
-    if (!sameToken(msg.token, token)) return { ok: false, code: 'EAUTH', error: '令牌不匹配' };
+    const execFlag = msg?.op === 'exec' ? { dispatched: false } : {};
+    if (!sameToken(msg.token, token)) return { ok: false, code: 'EAUTH', error: '令牌不匹配', ...execFlag };
     if (msg.expectedBuildId !== undefined && msg.expectedBuildId !== id) {
-      return { ok: false, code: 'ESTALE', error: 'broker 配置或代码已变化，请重新调用' };
+      return { ok: false, code: 'ESTALE', error: 'broker 配置或代码已变化，请重新调用', ...execFlag };
     }
-    if (stopping) return { ok: false, code: 'EBUSY', error: 'broker 正在退出' };
+    if (stopping) return { ok: false, code: 'EBUSY', error: 'broker 正在退出', ...execFlag };
     lastActivity = Date.now();
     switch (msg.op) {
       case 'hello':
@@ -168,21 +169,30 @@ export async function startBroker(opts = {}) {
       }
 
       let reply;
+      let parsedOp = null;
+      let brokerDispatched = false;
       try {
         const msg = JSON.parse(line);
+        parsedOp = msg?.op ?? null;
         const deadlineAt = Number.isFinite(msg?.deadlineAt) ? msg.deadlineAt : undefined;
         const onDispatched = () => {
+          brokerDispatched = true;
           if (!sock.destroyed && !disconnected) {
             try { sock.write(JSON.stringify({ event: 'dispatched' }) + '\n'); } catch { /* ignore */ }
           }
         };
         reply = await handle(msg, { signal: reqAc.signal, deadlineAt, onDispatched });
       } catch (e) {
+        const isExec = parsedOp === 'exec';
+        const isDispatched = Boolean(brokerDispatched || e?.dispatched === true || e?.uncertain === true);
+        const rawErr = String(e?.message || 'broker 内部错误');
         reply = {
           ok: false,
           code: publicErrorCode(e),
-          error: String(e?.message || 'broker 内部错误'),
-          ...(e?.dispatched === true ? { dispatched: true } : {}),
+          error: isExec && isDispatched ? formatUncertainExecMessage(rawErr) : rawErr,
+          ...(isExec
+            ? { dispatched: isDispatched, ...(isDispatched ? { uncertain: true } : {}) }
+            : (isDispatched ? { dispatched: true, uncertain: true } : {})),
         };
       } finally {
         sock.off('close', onSockClose);

@@ -54,12 +54,11 @@ async function runAuth(action, args = []) {
     throw new Error(`未知 auth 子命令 ${action ?? '(空)'}，可用: login、save、status、clear`);
   }
   const { authIdentityOf, loadConfig } = await import('./config.js');
-  const { clearStoredCredentials, createSecretStore } = await import('./secret-store.js');
+  const { clearStoredCredentials, createSecretStore, readValidPersistedSession } = await import('./secret-store.js');
   const config = loadConfig();
   const store = createSecretStore();
   const pwKey = { baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'password' };
   const sessKey = { baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'session' };
-  const fenceKey = { baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'session-fence' };
   const attemptKey = { ...pwKey, kind: 'password-attempt' };
 
   if (action === 'save') {
@@ -96,24 +95,14 @@ async function runAuth(action, args = []) {
     const savedPasswordBlocked = savedPassword && await store.has(attemptKey);
     let savedSession = null;
     if (store.available) {
-      const raw = await store.get(sessKey);
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw);
-          if (parsed?.expiresAt && parsed.user === config.user && parsed.baseUrl === config.jumpserver.baseUrl) {
-            const fenceOk = typeof parsed.fenceId === 'string' && parsed.fenceId
-              ? await store.get(fenceKey) === parsed.fenceId
-              : true;
-            if (fenceOk) {
-              const rem = Math.max(0, Math.round((parsed.expiresAt - Date.now()) / 60_000));
-              savedSession = {
-                expiresAt: new Date(parsed.expiresAt).toISOString(),
-                remainingMinutes: rem,
-                expired: Date.now() >= parsed.expiresAt,
-              };
-            }
-          }
-        } catch { /* 忽略损坏记录 */ }
+      const valid = await readValidPersistedSession(store, sessKey, { readOnly: true });
+      if (valid?.parsed) {
+        const rem = Math.max(0, Math.round((valid.parsed.expiresAt - Date.now()) / 60_000));
+        savedSession = {
+          expiresAt: new Date(valid.parsed.expiresAt).toISOString(),
+          remainingMinutes: rem,
+          expired: Date.now() >= valid.parsed.expiresAt,
+        };
       }
     }
     process.stdout.write(JSON.stringify({
@@ -181,18 +170,11 @@ async function run() {
         if (cmd === 'stop') {
           try {
             const { loadConfig } = await import('./config.js');
-            const { createSecretStore } = await import('./secret-store.js');
+            const { createSecretStore, revokePersistedSession } = await import('./secret-store.js');
             const cfg = loadConfig();
             const store = createSecretStore();
             if (store.available) {
-              const base = { baseUrl: cfg.jumpserver.baseUrl, user: cfg.user };
-              const results = await Promise.allSettled([
-                store.del({ ...base, kind: 'session' }),
-                store.del({ ...base, kind: 'session-fence' }),
-              ]);
-              for (const r of results) {
-                if (r.status === 'rejected') throw r.reason;
-              }
+              await revokePersistedSession(store, { baseUrl: cfg.jumpserver.baseUrl, user: cfg.user });
             }
           } catch (err) {
             if (err.cause?.code !== 'ENOENT') throw err;

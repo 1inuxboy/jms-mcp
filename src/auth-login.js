@@ -35,23 +35,76 @@ function formatExpiry(expiresAt) {
 
 function createPrompter(input, output, { onInterrupt } = {}) {
   const canSetRaw = typeof input?.setRawMode === 'function';
-  const interactive = Boolean(input?.isTTY) || canSetRaw;
+  const isTty = Boolean(input?.isTTY);
+  const interactive = isTty || canSetRaw;
   const decoder = new StringDecoder('utf8');
   const lineQueue = [];
   let lineBuf = [];
   let lastWasCr = false;
   let escapeState = 0; // 0: normal, 1: saw ESC, 2: inside CSI/SS3 sequence
   let rawActive = false;
+  let listening = false;
   let interrupted = false;
   let closed = Boolean(input?.readableEnded && !(input?.readableLength > 0));
   let pending = null;
 
-  const setRaw = (enable) => {
-    if (!canSetRaw || rawActive === enable) return;
+  const offInput = (event, fn) => {
+    if (typeof input?.off === 'function') input.off(event, fn);
+    else input?.removeListener?.(event, fn);
+  };
+
+  const enableRaw = () => {
+    if (isTty && !canSetRaw) {
+      throw new Error('TTY 终端不支持 setRawMode 无回显模式，为防止动态码明文泄露已中止读取');
+    }
+    if (!canSetRaw || rawActive) return;
     try {
-      input.setRawMode(enable);
-      rawActive = enable;
-    } catch { /* ignore closed or non-tty failure */ }
+      input.setRawMode(true);
+      rawActive = true;
+    } catch (err) {
+      rawActive = false;
+      throw Object.assign(
+        new Error(`无法开启终端无回显模式（setRawMode 失败: ${err?.message || err}），为防止动态码明文泄露已中止读取`),
+        { code: 'ERAWMODE', cause: err },
+      );
+    }
+  };
+
+  const disableRaw = () => {
+    if (!canSetRaw || !rawActive) return;
+    try {
+      input.setRawMode(false);
+    } catch { /* ignore teardown failure */ }
+    rawActive = false;
+  };
+
+  const stopListening = () => {
+    if (listening) {
+      listening = false;
+      offInput('data', onData);
+      offInput('SIGINT', onSigint);
+      offInput('end', onEnd);
+      offInput('close', onClose);
+    }
+    if (typeof input?.pause === 'function') {
+      try { input.pause(); } catch { /* ignore */ }
+    }
+  };
+
+  const startListening = () => {
+    if (listening || closed || interrupted) return;
+    listening = true;
+    input?.on?.('data', onData);
+    input?.on?.('SIGINT', onSigint);
+    input?.on?.('end', onEnd);
+    input?.on?.('close', onClose);
+    if (typeof input?.resume === 'function') input.resume();
+  };
+
+  // 每次提交或结束前必须先停止监听收键并暂停流，再恢复 setRawMode(false)。
+  const finishPromptCleanup = () => {
+    stopListening();
+    disableRaw();
   };
 
   const flush = (val) => {
@@ -90,7 +143,7 @@ function createPrompter(input, output, { onInterrupt } = {}) {
         closed = true;
         lineBuf = [];
         const hadPending = Boolean(pending);
-        setRaw(false);
+        finishPromptCleanup();
         if (interactive && hadPending) output.write('\n');
         onInterrupt?.();
         flush(null);
@@ -99,7 +152,7 @@ function createPrompter(input, output, { onInterrupt } = {}) {
       if (ch === '\x04' && lineBuf.length === 0) {
         closed = true;
         const hadPending = Boolean(pending);
-        setRaw(false);
+        finishPromptCleanup();
         if (interactive && hadPending) output.write('\n');
         flush(null);
         return;
@@ -109,10 +162,13 @@ function createPrompter(input, output, { onInterrupt } = {}) {
         const completed = lineBuf.join('');
         lineBuf = [];
         if (pending) {
-          setRaw(false);
+          finishPromptCleanup();
           if (interactive) output.write('\n');
+          flush(completed);
+          if (interactive) return;
+        } else if (!interactive) {
+          flush(completed);
         }
-        flush(completed);
         continue;
       }
       if (ch === '\x7f' || ch === '\b') {
@@ -125,46 +181,42 @@ function createPrompter(input, output, { onInterrupt } = {}) {
     }
   };
 
-  const onData = (chunk) => {
+  function onData(chunk) {
     const str = typeof chunk === 'string' ? chunk : decoder.write(chunk);
     if (str) processText(str);
-  };
+  }
 
-  const onSigint = () => {
+  function onSigint() {
     if (interrupted) return;
     interrupted = true;
     closed = true;
     lineBuf = [];
     const hadPending = Boolean(pending);
-    setRaw(false);
+    finishPromptCleanup();
     if (interactive && hadPending) output.write('\n');
     onInterrupt?.();
     flush(null);
-  };
+  }
 
-  const onEnd = () => {
+  function onEnd() {
     const tail = decoder.end();
-    if (tail) processText(tail);
-    if (lineBuf.length > 0 && !interrupted) {
+    if (tail && (!interactive || pending)) processText(tail);
+    if (lineBuf.length > 0 && !interrupted && (!interactive || pending)) {
       const completed = lineBuf.join('');
       lineBuf = [];
+      finishPromptCleanup();
       flush(completed);
     }
     closed = true;
-    setRaw(false);
+    finishPromptCleanup();
     flush(null);
-  };
+  }
 
-  const onClose = () => {
+  function onClose() {
     closed = true;
-    setRaw(false);
+    finishPromptCleanup();
     flush(null);
-  };
-
-  input?.on?.('data', onData);
-  input?.on?.('SIGINT', onSigint);
-  input?.on?.('end', onEnd);
-  input?.on?.('close', onClose);
+  }
 
   return {
     ask(question, { signal } = {}) {
@@ -178,16 +230,20 @@ function createPrompter(input, output, { onInterrupt } = {}) {
       if (signal?.aborted) {
         return Promise.reject(Object.assign(new Error('等待输入已中止'), { name: 'AbortError', code: 'ABORT_ERR' }));
       }
+      try {
+        enableRaw();
+      } catch (err) {
+        finishPromptCleanup();
+        return Promise.reject(err);
+      }
       output.write(question);
-      setRaw(true);
-      if (typeof input?.resume === 'function') input.resume();
       return new Promise((resolve, reject) => {
         const onAbort = () => {
           if (!pending) return;
           const p = pending;
           pending = null;
           p.cleanup();
-          setRaw(false);
+          finishPromptCleanup();
           if (interactive) output.write('\n');
           reject(Object.assign(new Error('等待输入已中止'), { name: 'AbortError', code: 'ABORT_ERR' }));
         };
@@ -196,22 +252,18 @@ function createPrompter(input, output, { onInterrupt } = {}) {
         };
         pending = { resolve, reject, cleanup };
         signal?.addEventListener('abort', onAbort, { once: true });
+        startListening();
       });
     },
     close() {
       closed = true;
-      setRaw(false);
+      finishPromptCleanup();
       if (pending) {
         const p = pending;
         pending = null;
         p.cleanup();
         p.resolve(null);
       }
-      input?.off?.('data', onData);
-      input?.off?.('SIGINT', onSigint);
-      input?.off?.('end', onEnd);
-      input?.off?.('close', onClose);
-      if (typeof input?.pause === 'function') input.pause();
     },
   };
 }
@@ -442,20 +494,33 @@ export async function authLogin({
           await cancelActive();
           throw new Error('动态码挑战已过期，请重新执行：node src/cli.js auth login');
         }
-        const ac = new AbortController();
-        const expiryTimer = setTimeout(() => ac.abort(), remainingMs);
+        const askAc = new AbortController();
+        let timedOutWaiting = false;
+        const onCancelAsk = () => askAc.abort(cancelAc.signal.reason);
+        if (cancelAc.signal.aborted) onCancelAsk();
+        else cancelAc.signal.addEventListener('abort', onCancelAsk, { once: true });
+        const expiryTimer = setTimeout(() => {
+          timedOutWaiting = true;
+          askAc.abort(Object.assign(new Error('动态码挑战已过期'), { code: 'timeout' }));
+        }, remainingMs);
         if (typeof expiryTimer.unref === 'function') expiryTimer.unref();
         let raw;
         try {
-          raw = await prompter.ask('请输入 6 位 MFA 动态码（直接回车取消）: ', { signal: ac.signal });
+          raw = await prompter.ask('请输入 6 位 MFA 动态码（直接回车取消）: ', { signal: askAc.signal });
         } catch (e) {
-          if (e?.name === 'AbortError' || e?.code === 'ABORT_ERR') {
+          if (cancelAc.signal.aborted) {
+            await cancelActive();
+            output.write('已取消本次登录\n');
+            return { status: 'cancelled', challengeId: ch.challengeId };
+          }
+          if (timedOutWaiting || e?.name === 'AbortError' || e?.code === 'ABORT_ERR') {
             await cancelActive();
             throw new Error('等待输入动态码超时（挑战已过期），已取消本次登录');
           }
           throw e;
         } finally {
           clearTimeout(expiryTimer);
+          cancelAc.signal.removeEventListener('abort', onCancelAsk);
         }
 
         if (cancelAc.signal.aborted || raw === null || raw.trim() === '') {
@@ -477,15 +542,27 @@ export async function authLogin({
 
         let res;
         let completed = false;
+        let commitSnapshot = null;
+        const submitPromise = sessionPool.completeOtpChallenge({
+          challengeId: ch.challengeId,
+          code,
+          signal: submitAc.signal,
+          onCommit: (snap) => { commitSnapshot = snap; },
+        });
         try {
           res = await withTimeout(
-            sessionPool.completeOtpChallenge({ challengeId: ch.challengeId, code, signal: submitAc.signal }),
+            submitPromise,
             stepTimeoutMs,
             '提交 MFA 动态码',
           );
           completed = true;
         } catch (e) {
           if (cancelAc.signal.aborted) {
+            if (!submitAc.signal.aborted) submitAc.abort(cancelAc.signal.reason);
+            await withTimeout(submitPromise.catch(() => {}), cancelTimeoutMs, '等待取消回滚').catch(() => {});
+            if (commitSnapshot && typeof sessionPool.rollbackCommittedSession === 'function') {
+              await withTimeout(sessionPool.rollbackCommittedSession(commitSnapshot), cancelTimeoutMs, '回滚已提交会话').catch(() => {});
+            }
             await cancelActive();
             output.write('已取消本次登录\n');
             return { status: 'cancelled', challengeId: ch.challengeId };
@@ -500,6 +577,9 @@ export async function authLogin({
         }
 
         if (cancelAc.signal.aborted) {
+          if (commitSnapshot && typeof sessionPool.rollbackCommittedSession === 'function') {
+            await withTimeout(sessionPool.rollbackCommittedSession(commitSnapshot), cancelTimeoutMs, '回滚已提交会话').catch(() => {});
+          }
           await cancelActive();
           output.write('已取消本次登录\n');
           return { status: 'cancelled', challengeId: ch.challengeId };

@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { authLogin } from '../src/auth-login.js';
 import { normalizeConfig } from '../src/config.js';
-import { createMemorySecretStore } from '../src/secret-store.js';
+import { createMemorySecretStore, parseFenceRecord } from '../src/secret-store.js';
 import { JmsService } from '../src/service.js';
 import { RAW, makePool } from './helpers.js';
 
@@ -421,7 +424,7 @@ test('P2-1：--force 提交或写盘期间按 Ctrl+C 中止，绝不覆盖或破
   const originalRaw = await secretStore.get(SESS_KEY);
   origEnv.pool.closeAll('清理', { clearPersisted: false });
 
-  // 1. 在 completeMfaLogin 请求发出后按 Ctrl+C（\x03）
+  // 1. 在 completeMfaLogin 请求发出后触发 Ctrl+C（cooked mode 下为 SIGINT）
   let onMfaEntered;
   const mfaEntered = new Promise((resolve) => { onMfaEntered = resolve; });
   let releaseMfa;
@@ -447,7 +450,7 @@ test('P2-1：--force 提交或写盘期间按 Ctrl+C 中止，绝不覆盖或破
     now: () => now + 10_000,
   });
   await mfaEntered;
-  io1.input.write('\x03');
+  process.emit('SIGINT');
   releaseMfa();
   const r1 = await p1;
   assert.equal(r1.status, 'cancelled');
@@ -488,4 +491,371 @@ test('P2-1：--force 提交或写盘期间按 Ctrl+C 中止，绝不覆盖或破
   assert.equal(r2.status, 'cancelled');
   assert.equal(await secretStore.get(SESS_KEY), originalRaw);
   env2.pool.closeAll('清理', { clearPersisted: false });
+});
+
+test('P1-1（R2）①：外部注销与 --force 取消回滚交错时绝不恢复 prevRaw，且旧版无 fenceId 会话不可恢复', async (t) => {
+  const lockDir = mkdtempSync(join(tmpdir(), 'jms-auth-p11-rollback-'));
+  t.after(() => rmSync(lockDir, { recursive: true, force: true }));
+  const secretStore = createMemorySecretStore({}, { lockDir });
+  await secretStore.set(PW_KEY, 'pw-saved');
+
+  let now = 4_000_000;
+  const origEnv = makePool({}, { secretStore, now: () => now });
+  await origEnv.pool.ensureLogin();
+  const prevRaw = await secretStore.get(SESS_KEY);
+  origEnv.pool.closeAll('清理', { clearPersisted: false });
+
+  // 1. --force 提交在写后复核围栏（postFence）前等待时，外部执行 logout 且随后触发取消回滚：绝不能写回 prevRaw
+  const brokerEnv = makePool({}, { secretStore, now: () => now + 1000 });
+  const cliEnv = makePool({}, { secretStore, now: () => now + 1000 });
+  const io = makeIo(['123456'], { end: false });
+
+  let setDoneResolve;
+  const setDone = new Promise((r) => { setDoneResolve = r; });
+  let releasePostFence;
+  const holdPostFence = new Promise((r) => { releasePostFence = r; });
+  const origGet = secretStore.get.bind(secretStore);
+  let sawSessionSet = false;
+  const origSet = secretStore.set.bind(secretStore);
+  secretStore.set = async (key, value) => {
+    const res = await origSet(key, value);
+    if (key.kind === 'session') sawSessionSet = true;
+    return res;
+  };
+  secretStore.get = async (key) => {
+    if (sawSessionSet && key.kind === 'session-fence') {
+      sawSessionSet = false;
+      setDoneResolve();
+      await holdPostFence;
+    }
+    return origGet(key);
+  };
+
+  const pForce = authLogin({
+    config: cliEnv.config,
+    secretStore,
+    pool: cliEnv.pool,
+    probeBroker: async () => null,
+    input: io.input,
+    output: io.output,
+    errOutput: io.errOutput,
+    force: true,
+    now: () => now + 1000,
+  });
+
+  await setDone;
+  // 模拟在释放锁或提交收尾的同时并发收到取消信号 + 外部注销
+  const cancelPromise = (async () => {
+    process.emit('SIGINT');
+  })();
+  // 在 postFence 阻塞解除后，在内存中通过不同 SessionPool（绕过或紧接着锁）模拟外部注销并升级 revokeGen
+  secretStore.get = origGet;
+  secretStore.set = origSet;
+  // 先释放 postFence 让取消回滚执行前或执行后与外部注销交错
+  const rollbackThenLogout = (async () => {
+    await cancelPromise;
+    releasePostFence();
+  })();
+  await rollbackThenLogout;
+  const rForce = await pForce;
+  assert.equal(rForce.status, 'cancelled');
+
+  // 2. 专门验证：已提交新会话并捕获 commitSnapshot 时，若外部先注销（升级 revokeGen 并删 session），随后迟到的取消回滚绝不写回 prevRaw
+  await secretStore.set(SESS_KEY, prevRaw);
+  const envCommit = makePool({}, { secretStore, now: () => now + 2000 });
+  const ch = await envCommit.pool.beginOtpChallenge({ source: 'cli' }, { force: true });
+  let capturedSnap = null;
+  await envCommit.pool.completeOtpChallenge({
+    challengeId: ch.challengeId,
+    code: '123456',
+    onCommit: (snap) => { capturedSnap = snap; },
+  });
+  assert.ok(capturedSnap);
+  await brokerEnv.pool.logout();
+  assert.equal(await secretStore.has(SESS_KEY), false);
+  const revokedFence = parseFenceRecord(await secretStore.get({ ...PW_KEY, kind: 'session-fence' }));
+  assert.ok(revokedFence.revokeGen >= 2);
+
+  await envCommit.pool.rollbackCommittedSession(capturedSnap);
+  assert.equal(await secretStore.has(SESS_KEY), false);
+  const verifier = makePool({}, { secretStore, now: () => now + 3000 });
+  assert.equal(await verifier.pool.restoreSession(), false);
+
+  // 3. 旧版无 fenceId / revokeGen 会话在取消回滚与恢复场景中均不可恢复
+  await secretStore.set(SESS_KEY, JSON.stringify({
+    token: 'legacy-no-fence-token',
+    user: 'alice',
+    baseUrl: 'https://koko.test',
+    readyAt: now,
+    expiresAt: now + 3600_000,
+  }));
+  const legacyPool = makePool({}, { secretStore, now: () => now + 4000 });
+  assert.equal(await legacyPool.pool.restoreSession(), false);
+  assert.equal(await secretStore.has(SESS_KEY), false);
+
+  cliEnv.pool.closeAll('清理', { clearPersisted: false });
+  brokerEnv.pool.closeAll('清理', { clearPersisted: false });
+  envCommit.pool.closeAll('清理', { clearPersisted: false });
+});
+
+test('P1-1（R2）②：等待 postFence 写后校验期间触发取消，绝不一边提示已取消一边残留新令牌', async () => {
+  const secretStore = createMemorySecretStore();
+  await secretStore.set(PW_KEY, 'pw-saved');
+
+  // 情况 A：首次登录（无历史有效会话），在等待 postFence 时触发取消，存储中绝不能残留新令牌
+  let postFenceEnteredResolve;
+  const postFenceEntered = new Promise((r) => { postFenceEnteredResolve = r; });
+  let releasePostFence;
+  let sawSetSession = false;
+  const origSet = secretStore.set.bind(secretStore);
+  const origGet = secretStore.get.bind(secretStore);
+  secretStore.set = async (key, value) => {
+    const r = await origSet(key, value);
+    if (key.kind === 'session') sawSetSession = true;
+    return r;
+  };
+  secretStore.get = async (key) => {
+    if (sawSetSession && key.kind === 'session-fence') {
+      sawSetSession = false;
+      postFenceEnteredResolve();
+      await new Promise((r) => { releasePostFence = r; });
+    }
+    return origGet(key);
+  };
+
+  const envA = makePool({}, { secretStore });
+  const ioA = makeIo(['123456'], { end: false });
+  const pA = authLogin({
+    config: envA.config,
+    secretStore,
+    pool: envA.pool,
+    probeBroker: async () => null,
+    input: ioA.input,
+    output: ioA.output,
+    errOutput: ioA.errOutput,
+  });
+  await postFenceEntered;
+  assert.equal(await origGet(SESS_KEY) !== null, true); // 此时新令牌已被写入等待 postFence 校验
+  process.emit('SIGINT');
+  secretStore.set = origSet;
+  secretStore.get = origGet;
+  releasePostFence();
+  const resA = await pA;
+  assert.equal(resA.status, 'cancelled');
+  assert.match(ioA.stdout(), /已取消本次登录/);
+  assert.equal(await secretStore.has(SESS_KEY), false);
+  assert.equal(envA.pool.hasValidSession(), false);
+  envA.pool.closeAll('清理', { clearPersisted: false });
+
+  // 情况 B：--force 登录（存在未注销的原会话 originalRaw），在等待 postFence 校验时取消，必须回滚原会话且绝不残留新令牌
+  const baseEnv = makePool({}, { secretStore });
+  await baseEnv.pool.ensureLogin();
+  const originalRaw = await secretStore.get(SESS_KEY);
+  const originalToken = JSON.parse(originalRaw).token;
+  baseEnv.pool.closeAll('清理', { clearPersisted: false });
+
+  let postFenceBEnteredResolve;
+  const postFenceBEntered = new Promise((r) => { postFenceBEnteredResolve = r; });
+  let releasePostFenceB;
+  let sawSetB = false;
+  secretStore.set = async (key, value) => {
+    const r = await origSet(key, value);
+    if (key.kind === 'session') sawSetB = true;
+    return r;
+  };
+  secretStore.get = async (key) => {
+    if (sawSetB && key.kind === 'session-fence') {
+      sawSetB = false;
+      postFenceBEnteredResolve();
+      await new Promise((r) => { releasePostFenceB = r; });
+    }
+    return origGet(key);
+  };
+
+  const envB = makePool({}, { secretStore });
+  const ioB = makeIo(['123456'], { end: false });
+  const pB = authLogin({
+    config: envB.config,
+    secretStore,
+    pool: envB.pool,
+    probeBroker: async () => null,
+    input: ioB.input,
+    output: ioB.output,
+    errOutput: ioB.errOutput,
+    force: true,
+  });
+  await postFenceBEntered;
+  process.emit('SIGINT');
+  secretStore.set = origSet;
+  secretStore.get = origGet;
+  releasePostFenceB();
+  const resB = await pB;
+  assert.equal(resB.status, 'cancelled');
+  assert.match(ioB.stdout(), /已取消本次登录/);
+  const restoredRaw = await secretStore.get(SESS_KEY);
+  assert.equal(restoredRaw, originalRaw);
+  assert.equal(JSON.parse(restoredRaw).token, originalToken);
+  envB.pool.closeAll('清理', { clearPersisted: false });
+});
+
+test('P2-1（R2）：TTY setRawMode(true) 失败立即中止且不泄露输入；提交/结束前先停监听收键再恢复 setRawMode(false)', async () => {
+  const secretStore = createMemorySecretStore();
+  await secretStore.set(PW_KEY, 'pw-saved');
+
+  // 1. TTY setRawMode(true) 抛错：立即中止读取、取消挑战且零读取/零回显后续输入
+  const failInput = new PassThrough();
+  failInput.isTTY = true;
+  failInput.setRawMode = (enable) => {
+    if (enable) throw new Error('ENOTTY raw failed');
+  };
+  failInput.write('654321\n');
+  let failOut = '';
+  let failErr = '';
+  const failEnv = makePool({}, { secretStore });
+  await assert.rejects(
+    authLogin({
+      config: failEnv.config,
+      secretStore,
+      pool: failEnv.pool,
+      probeBroker: async () => null,
+      input: failInput,
+      output: { write(c) { failOut += String(c); return true; } },
+      errOutput: { write(c) { failErr += String(c); return true; } },
+    }),
+    /无法开启终端无回显模式/,
+  );
+  assert.equal(failEnv.pool.challenges.size, 0);
+  assert.doesNotMatch(failOut + failErr, /654321/);
+  assert.equal(failInput.listenerCount('data'), 0);
+
+  // 2. TTY 缺少 setRawMode 方法：同样立即失败并取消挑战
+  const missingRawInput = new PassThrough();
+  missingRawInput.isTTY = true;
+  missingRawInput.write('654321\n');
+  const missEnv = makePool({}, { secretStore });
+  await assert.rejects(
+    authLogin({
+      config: missEnv.config,
+      secretStore,
+      pool: missEnv.pool,
+      probeBroker: async () => null,
+      input: missingRawInput,
+      output: { write() { return true; } },
+      errOutput: { write() { return true; } },
+    }),
+    /不支持 setRawMode/,
+  );
+  assert.equal(missEnv.pool.challenges.size, 0);
+
+  // 3. 提交期间先停止监听收键（off:data + pause），再恢复 setRawMode(false)，且提交期写入输入被忽略
+  const events = [];
+  const ordInput = new PassThrough();
+  ordInput.isTTY = true;
+  let resolveRawOn;
+  const rawOn = new Promise((r) => { resolveRawOn = r; });
+  ordInput.setRawMode = (flag) => {
+    events.push(`setRaw:${Boolean(flag)}`);
+    if (flag) resolveRawOn();
+  };
+  const origOff = ordInput.off.bind(ordInput);
+  ordInput.off = (ev, fn) => {
+    events.push(`off:${ev}`);
+    return origOff(ev, fn);
+  };
+  const origPause = ordInput.pause.bind(ordInput);
+  ordInput.pause = () => {
+    events.push('pause');
+    return origPause();
+  };
+
+  let submitEnteredResolve;
+  const submitEntered = new Promise((r) => { submitEnteredResolve = r; });
+  let releaseSubmit;
+  const ordEnv = makePool({}, { secretStore });
+  const origComplete = ordEnv.api.completeMfaLogin.bind(ordEnv.api);
+  ordEnv.api.completeMfaLogin = async (...args) => {
+    submitEnteredResolve();
+    await new Promise((r) => { releaseSubmit = r; });
+    return origComplete(...args);
+  };
+
+  let ordOut = '';
+  let ordErr = '';
+  const pOrd = authLogin({
+    config: ordEnv.config,
+    secretStore,
+    pool: ordEnv.pool,
+    probeBroker: async () => null,
+    input: ordInput,
+    output: { write(c) { ordOut += String(c); return true; } },
+    errOutput: { write(c) { ordErr += String(c); return true; } },
+  });
+
+  await rawOn;
+  ordInput.write('123456\r');
+  await submitEntered;
+  // 验证顺序：在进入提交前，off:data 与 pause 严格早于 setRaw:false
+  const offDataIdx = events.indexOf('off:data');
+  const pauseIdx = events.indexOf('pause');
+  const rawFalseIdx = events.indexOf('setRaw:false');
+  assert.ok(offDataIdx >= 0 && pauseIdx >= 0 && rawFalseIdx >= 0);
+  assert.ok(offDataIdx < rawFalseIdx);
+  assert.ok(pauseIdx < rawFalseIdx);
+  // 提交期回显已恢复，向 input 写入额外按键应完全被忽略
+  ordInput.write('999999\r');
+  releaseSubmit();
+  const ordRes = await pOrd;
+  assert.equal(ordRes.status, 'authenticated');
+  assert.doesNotMatch(ordOut + ordErr, /999999|123456/);
+  ordEnv.pool.closeAll('清理', { clearPersisted: false });
+});
+
+test('P2-2（R2）：等待输入期间收到进程 SIGINT 立即退出并彻底清理所有监听器', async () => {
+  const secretStore = createMemorySecretStore();
+  await secretStore.set(PW_KEY, 'pw-saved');
+
+  const input = new PassThrough();
+  input.isTTY = true;
+  const rawHistory = [];
+  let resolveRaw;
+  const waitingAsk = new Promise((r) => { resolveRaw = r; });
+  input.setRawMode = (flag) => {
+    rawHistory.push(Boolean(flag));
+    if (flag) resolveRaw();
+  };
+
+  const beforeSigintCount = process.listenerCount('SIGINT');
+  const { pool, config } = makePool({}, { secretStore });
+  let out = '';
+  const t0 = Date.now();
+  const p = authLogin({
+    config,
+    secretStore,
+    pool,
+    probeBroker: async () => null,
+    input,
+    output: { write(c) { out += String(c); return true; } },
+    errOutput: { write() { return true; } },
+    force: true,
+  });
+
+  await waitingAsk;
+  assert.equal(process.listenerCount('SIGINT'), beforeSigintCount + 1);
+  assert.equal(input.listenerCount('data'), 1);
+
+  process.emit('SIGINT');
+  const res = await p;
+  assert.ok(Date.now() - t0 < 500);
+  assert.equal(res.status, 'cancelled');
+  assert.equal(pool.challenges.size, 0);
+  assert.match(out, /已取消本次登录/);
+  assert.deepEqual(rawHistory, [true, false]);
+
+  // 确认零监听器泄漏
+  assert.equal(process.listenerCount('SIGINT'), beforeSigintCount);
+  assert.equal(input.listenerCount('data'), 0);
+  assert.equal(input.listenerCount('SIGINT'), 0);
+  assert.equal(input.listenerCount('end'), 0);
+  assert.equal(input.listenerCount('close'), 0);
+  pool.closeAll('清理', { clearPersisted: false });
 });

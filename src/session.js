@@ -5,8 +5,19 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Client } from 'ssh2';
 import { JumpServerApi } from './jumpserver.js';
+import { UNCERTAIN_EXEC_MSG } from './ipc.js';
 import { askOtp, askPassword, composeDescription, notifyUser, showError } from './prompt.js';
-import { clearStoredCredentials, createSecretStore } from './secret-store.js';
+import {
+  acquireSessionFenceState,
+  clearStoredCredentials,
+  createSecretStore,
+  getCurrentFenceStateUnlocked,
+  parsePersistedSession,
+  readStoreMeta,
+  revokePersistedSession,
+  withStoreLock,
+  writeStoreMeta,
+} from './secret-store.js';
 
 /** 密码在弹窗里最多输几次；剩余次数低于下限时不再让用户当场重输，避免把账号锁了 */
 const MAX_PASSWORD_ATTEMPTS = 3;
@@ -206,7 +217,7 @@ export function execOnce(client, command, timeoutMs, killGraceMs = KILL_GRACE_MS
       try { activeStream?.destroy?.(); } catch { /* 忽略 */ }
       try { client?.end?.(); } catch { /* 已关闭 */ }
       reject(Object.assign(
-        new Error('等待远端命令结果超时或连接已断开：命令可能已发出，执行结果未知，请勿盲目重试非幂等操作'),
+        new Error(`等待远端命令结果超时或连接已断开：${UNCERTAIN_EXEC_MSG}`),
         { code: isDeadline ? 'timeout' : 'aborted', dispatched: true, uncertain: true },
       ));
     };
@@ -227,71 +238,85 @@ export function execOnce(client, command, timeoutMs, killGraceMs = KILL_GRACE_MS
       done = true;
       cleanupMonitors();
       reject(Object.assign(
-        new Error(`打开执行通道超时（${Math.round(Math.min(timeoutMs, OPEN_CHANNEL_TIMEOUT_MS) / 1000)}s 内 KoKo 未确认）`),
+        new Error(`打开执行通道超时（${Math.round(Math.min(timeoutMs, OPEN_CHANNEL_TIMEOUT_MS) / 1000)}s 内 KoKo 未确认）：${UNCERTAIN_EXEC_MSG}`),
         { code: 'timeout', dispatched: true, uncertain: true },
       ));
     }, Math.min(timeoutMs, OPEN_CHANNEL_TIMEOUT_MS));
 
+    let syncFailed = false;
     try {
-      onDispatched?.();
-    } catch { /* ignore listener errors */ }
-
-    client.exec(command, (err, stream) => {
-      clearTimeout(openTimer);
-      if (abandoned || done) {
-        cleanupMonitors();
-        try { stream?.signal?.('KILL'); } catch { /* 忽略 */ }
-        try { stream?.close?.(); } catch { /* 已关闭 */ }
-        return;
-      }
-      if (err) {
+      client.exec(command, (err, stream) => {
+        clearTimeout(openTimer);
+        if (abandoned || done) {
+          cleanupMonitors();
+          try { stream?.signal?.('KILL'); } catch { /* 忽略 */ }
+          try { stream?.close?.(); } catch { /* 已关闭 */ }
+          return;
+        }
+        if (err) {
+          done = true;
+          syncFailed = true;
+          cleanupMonitors();
+          reject(Object.assign(new Error(`打开执行通道失败: ${err.message}`), { dispatched: false }));
+          return;
+        }
+        activeStream = stream;
+        // 按字节收集，结束时一次性解码，避免多字节字符被分块截断成乱码
+        const out = { stdout: [], stderr: [], bytes: 0 };
+        let truncated = false;
+        let timedOut = false;
+        const collect = (which) => (chunk) => {
+          const room = OUTPUT_LIMIT - out.bytes;
+          if (room <= 0) { truncated = true; return; }
+          const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
+          if (part.length < chunk.length) truncated = true;
+          out[which].push(part);
+          out.bytes += part.length;
+        };
+        const finish = (code, signalName) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          clearTimeout(graceTimer);
+          cleanupMonitors();
+          resolve({
+            exitCode: code ?? null,
+            signal: signalName ?? null,
+            stdout: Buffer.concat(out.stdout).toString('utf8'),
+            stderr: Buffer.concat(out.stderr).toString('utf8'),
+            timedOut,
+            truncated,
+          });
+        };
+        timer = setTimeout(() => {
+          timedOut = true;
+          try { stream.signal?.('KILL'); } catch { /* KoKo 可能不支持 */ }
+          try { stream.close(); } catch { /* 已关闭 */ }
+          if (done) return;
+          graceTimer = setTimeout(() => {
+            try { stream.destroy?.(); } catch { /* 忽略 */ }
+            finish(null, null);
+          }, killGraceMs);
+        }, timeoutMs);
+        stream.on('data', collect('stdout'));
+        stream.stderr.on('data', collect('stderr'));
+        stream.on('close', (code, signalName) => finish(code, signalName));
+      });
+    } catch (err) {
+      syncFailed = true;
+      if (!done) {
         done = true;
+        clearTimeout(openTimer);
         cleanupMonitors();
-        reject(new Error(`打开执行通道失败: ${err.message}`));
-        return;
+        reject(Object.assign(new Error(`打开执行通道失败: ${err?.message || err}`), { dispatched: false }));
       }
-      activeStream = stream;
-      // 按字节收集，结束时一次性解码，避免多字节字符被分块截断成乱码
-      const out = { stdout: [], stderr: [], bytes: 0 };
-      let truncated = false;
-      let timedOut = false;
-      const collect = (which) => (chunk) => {
-        const room = OUTPUT_LIMIT - out.bytes;
-        if (room <= 0) { truncated = true; return; }
-        const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
-        if (part.length < chunk.length) truncated = true;
-        out[which].push(part);
-        out.bytes += part.length;
-      };
-      const finish = (code, signalName) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        clearTimeout(graceTimer);
-        cleanupMonitors();
-        resolve({
-          exitCode: code ?? null,
-          signal: signalName ?? null,
-          stdout: Buffer.concat(out.stdout).toString('utf8'),
-          stderr: Buffer.concat(out.stderr).toString('utf8'),
-          timedOut,
-          truncated,
-        });
-      };
-      timer = setTimeout(() => {
-        timedOut = true;
-        try { stream.signal?.('KILL'); } catch { /* KoKo 可能不支持 */ }
-        try { stream.close(); } catch { /* 已关闭 */ }
-        if (done) return;
-        graceTimer = setTimeout(() => {
-          try { stream.destroy?.(); } catch { /* 忽略 */ }
-          finish(null, null);
-        }, killGraceMs);
-      }, timeoutMs);
-      stream.on('data', collect('stdout'));
-      stream.stderr.on('data', collect('stderr'));
-      stream.on('close', (code, signalName) => finish(code, signalName));
-    });
+      return;
+    }
+    if (!syncFailed && !done) {
+      try {
+        onDispatched?.();
+      } catch { /* ignore listener errors */ }
+    }
   });
 }
 
@@ -346,6 +371,15 @@ export class SessionPool {
     return result;
   }
 
+  // 会话持久化、恢复、条件删除、取消回滚与注销统一通过进程内队列 + 跨进程互斥锁串行化。
+  #withSessionLock(action) {
+    return this.#withStore(() => withStoreLock(
+      this.secretStore,
+      this.#secretKey('session-lock'),
+      action,
+    ));
+  }
+
   #assertEpoch(epoch) {
     if (epoch !== this.logoutEpoch) throw new Error('登录期间已执行注销，本次登录已作废');
   }
@@ -388,18 +422,11 @@ export class SessionPool {
   async #acquireSessionFence(epoch) {
     if (!this.#usePersistSession()) return null;
     try {
-      return await this.#withStore(async () => {
+      return await this.#withSessionLock(async () => {
         this.#assertEpoch(epoch);
-        const fenceKey = this.#secretKey('session-fence');
-        let fence = await this.secretStore.get(fenceKey);
+        const fence = await acquireSessionFenceState(this.secretStore, this.#secretKey('session-fence'), { locked: true });
         this.#assertEpoch(epoch);
-        if (!fence) {
-          const candidate = randomUUID();
-          const claimed = await this.secretStore.claim(fenceKey, candidate);
-          fence = claimed ? candidate : await this.secretStore.get(fenceKey);
-          this.#assertEpoch(epoch);
-        }
-        return fence || null;
+        return fence;
       });
     } catch (err) {
       if (epoch !== this.logoutEpoch) throw err;
@@ -418,6 +445,10 @@ export class SessionPool {
 
   async #deletePersistedSessionIfIdMatchesUnlocked(expectedSessionId) {
     const sessKey = this.#secretKey('session');
+    const hasRawCheck = typeof this.secretStore.readRawBlob === 'function'
+      && typeof this.secretStore.delIfRawMatches === 'function';
+    const rawBlob = hasRawCheck ? this.secretStore.readRawBlob(sessKey) : undefined;
+    if (hasRawCheck && !rawBlob) return false;
     const cur = await this.secretStore.get(sessKey).catch(() => null);
     if (!cur) return false;
     let parsed;
@@ -427,70 +458,146 @@ export class SessionPool {
       return false;
     }
     if (deriveSessionId(parsed, cur) !== expectedSessionId) return false;
+    if (hasRawCheck) {
+      return this.secretStore.delIfRawMatches(sessKey, rawBlob);
+    }
     return this.secretStore.del(sessKey);
   }
 
   async #clearPersistedSessionIfMatches(login) {
     if (!this.#usePersistSession() || !login?.sessionId) return false;
-    return this.#withStore(() => this.#deletePersistedSessionIfIdMatchesUnlocked(login.sessionId));
+    return this.#withSessionLock(() => this.#deletePersistedSessionIfIdMatchesUnlocked(login.sessionId));
   }
 
-  async #clearPersistedSessionUnlocked() {
-    const [sessionRes, fenceRes] = await Promise.allSettled([
-      this.secretStore.del(this.#secretKey('session')),
-      this.secretStore.del(this.#secretKey('session-fence')),
-    ]);
-    if (sessionRes.status === 'rejected') throw sessionRes.reason;
-    if (fenceRes.status === 'rejected') throw fenceRes.reason;
-    return sessionRes.value;
+  async #isFenceCurrentUnlocked(fence, epoch) {
+    if (!fence?.fenceId || !Number.isInteger(fence?.revokeGen)) return false;
+    if (epoch !== this.logoutEpoch) return false;
+    const { fence: cur, meta } = await getCurrentFenceStateUnlocked(this.secretStore, this.#secretKey('session'));
+    return Boolean(
+      cur
+      && cur.fenceId === fence.fenceId
+      && cur.revokeGen === fence.revokeGen
+      && (meta.revokeGen || 0) <= fence.revokeGen
+    );
   }
 
-  async #finalizeLogin(res, epoch, { fenceId = null, signal = null } = {}) {
+  async #rollbackPersistedSessionUnlocked({ sessionId, sessionVersion, fence, prevRaw = null, prevParsed = null, epoch = this.logoutEpoch }) {
+    const sessKey = this.#secretKey('session');
+    const { user, jumpserver: { baseUrl } } = this.config;
+    const curRaw = await this.secretStore.get(sessKey).catch(() => null);
+    const curParsed = parsePersistedSession(curRaw, { user, baseUrl });
+    if (!curParsed || curParsed.sessionId !== sessionId || (curParsed.sessionVersion ?? sessionVersion) !== sessionVersion) {
+      return false;
+    }
+    const metaNow = await readStoreMeta(this.secretStore, sessKey).catch(() => ({ revokeGen: 0, sessionVersion: 0 }));
+    const fenceStillValid = await this.#isFenceCurrentUnlocked(fence, epoch);
+    const prevValidToRestore = Boolean(
+      fenceStillValid
+      && prevRaw
+      && prevParsed
+      && prevParsed.fenceId === fence.fenceId
+      && prevParsed.revokeGen === fence.revokeGen
+      && (metaNow.revokeGen || 0) <= prevParsed.revokeGen
+      && this.now() < prevParsed.expiresAt
+    );
+    if (prevValidToRestore) {
+      await this.secretStore.set(sessKey, prevRaw).catch(() => {});
+      const nextVer = Math.max(metaNow.sessionVersion || 0, sessionVersion) + 1;
+      await writeStoreMeta(this.secretStore, sessKey, {
+        revokeGen: Math.max(metaNow.revokeGen || 0, fence.revokeGen),
+        sessionVersion: nextVer,
+      }).catch(() => {});
+      if (!(await this.#isFenceCurrentUnlocked(fence, epoch))) {
+        await this.#deletePersistedSessionIfIdMatchesUnlocked(prevParsed.sessionId).catch(() => {});
+        return false;
+      }
+      return true;
+    }
+    await this.#deletePersistedSessionIfIdMatchesUnlocked(sessionId).catch(() => {});
+    return true;
+  }
+
+  async rollbackCommittedSession(snapshot) {
+    if (!snapshot || !this.#usePersistSession()) return false;
+    const ok = await this.#withSessionLock(() => this.#rollbackPersistedSessionUnlocked(snapshot));
+    if (this.sessions.get(LOGIN_KEY)?.sessionId === snapshot.sessionId) {
+      this.close(LOGIN_KEY, '登录已取消，已回滚会话', { clearPersisted: false });
+    }
+    return ok;
+  }
+
+  async #finalizeLogin(res, epoch, { fence = null, signal = null, onCommit = null } = {}) {
     const { user, ttlMs } = this.config;
+    const baseUrl = this.config.jumpserver.baseUrl;
     this.#assertEpoch(epoch);
     assertNotCancelled(signal);
     const readyAt = this.now();
     const expiresAt = Math.min(readyAt + ttlMs, res.expiresAt ?? Infinity);
     const sessionId = randomUUID();
     let persisted = false;
-    if (this.#usePersistSession() && fenceId) {
+    let commitSnapshot = null;
+    if (this.#usePersistSession() && fence?.fenceId && Number.isInteger(fence?.revokeGen)) {
       const sessKey = this.#secretKey('session');
-      const fenceKey = this.#secretKey('session-fence');
-      const payload = JSON.stringify({
-        sessionId,
-        fenceId,
-        token: res.token,
-        user,
-        baseUrl: this.config.jumpserver.baseUrl,
-        readyAt,
-        expiresAt,
-      });
       try {
-        await this.#withStore(async () => {
+        await this.#withSessionLock(async () => {
           this.#assertEpoch(epoch);
           assertNotCancelled(signal);
-          if (fenceId) {
-            const curFence = await this.secretStore.get(fenceKey);
-            if (curFence !== fenceId) {
-              throw Object.assign(new Error('登录期间已执行注销，本次登录已作废'), { code: 'revoked' });
-            }
+          if (!(await this.#isFenceCurrentUnlocked(fence, epoch))) {
+            throw Object.assign(new Error('登录期间已执行注销，本次登录已作废'), { code: 'revoked' });
           }
           const prevRaw = signal ? await this.secretStore.get(sessKey).catch(() => null) : null;
+          const metaBefore = await readStoreMeta(this.secretStore, sessKey).catch(() => ({ revokeGen: 0, sessionVersion: 0 }));
+          const prevParsed = prevRaw ? parsePersistedSession(prevRaw, { user, baseUrl }) : null;
+          const prevCanRestore = Boolean(
+            prevParsed
+            && prevParsed.fenceId === fence.fenceId
+            && prevParsed.revokeGen === fence.revokeGen
+            && (metaBefore.revokeGen || 0) <= prevParsed.revokeGen
+            && this.now() < prevParsed.expiresAt
+          );
+          const sessionVersion = Math.max(metaBefore.sessionVersion || 0, prevParsed?.sessionVersion || 0) + 1;
+          const payload = JSON.stringify({
+            sessionId,
+            sessionVersion,
+            fenceId: fence.fenceId,
+            revokeGen: fence.revokeGen,
+            token: res.token,
+            user,
+            baseUrl,
+            readyAt,
+            expiresAt,
+          });
+          this.#assertEpoch(epoch);
           assertNotCancelled(signal);
           await this.secretStore.set(sessKey, payload);
+          await writeStoreMeta(this.secretStore, sessKey, {
+            revokeGen: Math.max(metaBefore.revokeGen || 0, fence.revokeGen),
+            sessionVersion,
+          });
+          if (!(await this.#isFenceCurrentUnlocked(fence, epoch))) {
+            await this.#deletePersistedSessionIfIdMatchesUnlocked(sessionId).catch(() => {});
+            throw Object.assign(new Error('登录期间已执行注销，本次登录已作废'), { code: 'revoked' });
+          }
           if (signal?.aborted) {
-            if (prevRaw != null) await this.secretStore.set(sessKey, prevRaw).catch(() => {});
-            else await this.#deletePersistedSessionIfIdMatchesUnlocked(sessionId).catch(() => {});
+            await this.#rollbackPersistedSessionUnlocked({
+              sessionId,
+              sessionVersion,
+              fence,
+              prevRaw: prevCanRestore ? prevRaw : null,
+              prevParsed: prevCanRestore ? prevParsed : null,
+              epoch,
+            });
             assertNotCancelled(signal);
           }
-          if (fenceId) {
-            const postFence = await this.secretStore.get(fenceKey);
-            if (postFence !== fenceId) {
-              await this.#deletePersistedSessionIfIdMatchesUnlocked(sessionId).catch(() => {});
-              throw Object.assign(new Error('登录期间已执行注销，本次登录已作废'), { code: 'revoked' });
-            }
-          }
           persisted = true;
+          commitSnapshot = {
+            epoch,
+            sessionId,
+            sessionVersion,
+            fence,
+            prevRaw: prevCanRestore ? prevRaw : null,
+            prevParsed: prevCanRestore ? prevParsed : null,
+          };
         });
       } catch (err) {
         if (err?.code === 'revoked') {
@@ -498,24 +605,45 @@ export class SessionPool {
           throw err;
         }
         if (err?.code === 'aborted' || signal?.aborted || epoch !== this.logoutEpoch) {
+          if (persisted && commitSnapshot) {
+            await this.rollbackCommittedSession(commitSnapshot).catch(() => {});
+          }
           throw err;
         }
         this.log(`保存登录态到系统凭据库失败: ${err.message}`);
       }
     }
-    this.#assertEpoch(epoch);
-    assertNotCancelled(signal);
-    const entry = this.#installSession({ sessionId, fenceId, token: res.token, user, readyAt, expiresAt }, persisted);
+    try {
+      this.#assertEpoch(epoch);
+      assertNotCancelled(signal);
+    } catch (err) {
+      if (persisted && commitSnapshot) {
+        await this.rollbackCommittedSession(commitSnapshot).catch(() => {});
+      }
+      throw err;
+    }
+    const entry = this.#installSession({
+      sessionId,
+      fenceId: fence?.fenceId ?? null,
+      revokeGen: fence?.revokeGen ?? null,
+      token: res.token,
+      user,
+      readyAt,
+      expiresAt,
+    }, persisted);
+    if (persisted && commitSnapshot) {
+      try { onCommit?.(commitSnapshot); } catch { /* ignore */ }
+    }
     this.log(`已登录 ${user}，有效期至 ${new Date(expiresAt).toISOString()}`);
     const until = new Date(expiresAt).toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     Promise.resolve(this.notify({ title: 'JumpServer 已登录', message: `${user} 登录成功，有效期至 ${until}。期间 AI 连接各服务器不再需要输入。` })).catch(() => {});
     return entry;
   }
 
-  #installSession({ sessionId = randomUUID(), fenceId = null, token, user, readyAt, expiresAt }, persisted) {
+  #installSession({ sessionId = randomUUID(), fenceId = null, revokeGen = null, token, user, readyAt, expiresAt }, persisted) {
     const prev = this.sessions.get(LOGIN_KEY);
     if (prev?.timer) clearTimeout(prev.timer);
-    const entry = { sessionId, fenceId, token, user, readyAt, expiresAt, persisted, timer: null };
+    const entry = { sessionId, fenceId, revokeGen, token, user, readyAt, expiresAt, persisted, timer: null };
     entry.timer = setTimeout(() => {
       if (this.sessions.get(LOGIN_KEY) === entry) {
         this.close(LOGIN_KEY, '到达有效期', { clearPersisted: false });
@@ -564,48 +692,43 @@ export class SessionPool {
     if (!this.#usePersistSession() || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch || this.hasValidSession()) return false;
     const raw = await this.secretStore.get(this.#secretKey('session')).catch(() => null);
     if (!raw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
-    return this.#withStore(async () => {
+    return this.#withSessionLock(async () => {
       if (!this.#usePersistSession() || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
       if (this.hasValidSession()) return true;
-      const latestRaw = await this.secretStore.get(this.#secretKey('session')).catch(() => null);
-      if (!latestRaw || latestRaw !== raw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
-      let parsed;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        await this.#deletePersistedSessionIfRawMatchesUnlocked(raw);
+      const sessKey = this.#secretKey('session');
+      const latestRaw = await this.secretStore.get(sessKey).catch(() => null);
+      if (!latestRaw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+      const parsed = parsePersistedSession(latestRaw, {
+        user: this.config.user,
+        baseUrl: this.config.jumpserver.baseUrl,
+      });
+      if (!parsed) {
+        await this.#deletePersistedSessionIfRawMatchesUnlocked(latestRaw);
         return false;
       }
+      const { fence: curFence, meta } = await getCurrentFenceStateUnlocked(this.secretStore, sessKey);
+      if (this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
       if (
-        !parsed
-        || typeof parsed.token !== 'string'
-        || !parsed.token
-        || parsed.user !== this.config.user
-        || parsed.baseUrl !== this.config.jumpserver.baseUrl
-        || !Number.isFinite(parsed.expiresAt)
+        !curFence
+        || curFence.fenceId !== parsed.fenceId
+        || curFence.revokeGen !== parsed.revokeGen
+        || (meta.revokeGen || 0) > parsed.revokeGen
       ) {
-        await this.#deletePersistedSessionIfRawMatchesUnlocked(raw);
+        await this.#deletePersistedSessionIfRawMatchesUnlocked(latestRaw);
         return false;
-      }
-      if (typeof parsed.fenceId === 'string' && parsed.fenceId) {
-        const currentFence = await this.secretStore.get(this.#secretKey('session-fence')).catch(() => null);
-        if (this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
-        if (currentFence !== parsed.fenceId) {
-          await this.#deletePersistedSessionIfRawMatchesUnlocked(raw);
-          return false;
-        }
       }
       const now = this.now();
       const readyAt = Number.isFinite(parsed.readyAt) ? parsed.readyAt : now;
       const expiresAt = Math.min(parsed.expiresAt, readyAt + this.config.ttlMs);
       if (now >= expiresAt) {
-        if (now >= parsed.expiresAt) await this.#deletePersistedSessionIfRawMatchesUnlocked(raw);
+        if (now >= parsed.expiresAt) await this.#deletePersistedSessionIfRawMatchesUnlocked(latestRaw);
         return false;
       }
       if (this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
       this.#installSession({
-        sessionId: deriveSessionId(parsed, raw),
-        fenceId: typeof parsed.fenceId === 'string' ? parsed.fenceId : null,
+        sessionId: parsed.sessionId,
+        fenceId: parsed.fenceId,
+        revokeGen: parsed.revokeGen,
         token: parsed.token,
         user: parsed.user,
         readyAt,
@@ -648,7 +771,7 @@ export class SessionPool {
     const { user, ttlMs, pinentryPath } = this.config;
     const useSaved = this.#useSavedPassword();
     const epoch = this.logoutEpoch;
-    const fenceId = await this.#acquireSessionFence(epoch);
+    const fence = await this.#acquireSessionFence(epoch);
     const assertNotLoggedOut = () => this.#assertEpoch(epoch);
     const title = `JumpServer 登录 - ${user}`;
     // 弹窗显示实际接收密码和动态码的 API 地址
@@ -746,7 +869,7 @@ export class SessionPool {
       }
     }
 
-    return this.#finalizeLogin(res, epoch, { fenceId });
+    return this.#finalizeLogin(res, epoch, { fence });
   }
 
   #publicChallenge(ch) {
@@ -803,7 +926,7 @@ export class SessionPool {
   async #createOtpChallenge(context, epoch) {
     const { user } = this.config;
     const host = new URL(this.config.jumpserver.baseUrl).host;
-    const fenceId = await this.#acquireSessionFence(epoch);
+    const fence = await this.#acquireSessionFence(epoch);
     let started = null;
     try {
       started = await this.#withSavedPassword(async (password) => {
@@ -841,7 +964,7 @@ export class SessionPool {
       challengeUrl: started.challengeUrl,
       password: started.password,
       epoch,
-      fenceId,
+      fence,
       attempts: 0,
       expiresAt,
       busy: false,
@@ -855,7 +978,7 @@ export class SessionPool {
   }
 
   /** 提交 6-8 位一次性动态码完成两阶段登录；普通账号与特权账号共享同一登录态。 */
-  async completeOtpChallenge({ challengeId, code, signal } = {}) {
+  async completeOtpChallenge({ challengeId, code, signal, onCommit } = {}) {
     const cleanCode = String(code ?? '').trim();
     if (!OTP_CODE_RE.test(cleanCode)) {
       throw new Error('动态码格式无效，请输入 6-8 位数字');
@@ -889,13 +1012,13 @@ export class SessionPool {
       this.#dropChallenge(challengeId, '验证失败');
       throw e;
     }
-    const { epoch, fenceId } = ch;
+    const { epoch, fence } = ch;
     if (signal?.aborted) {
       this.#dropChallenge(challengeId, '已取消');
       assertNotCancelled(signal);
     }
     this.#dropChallenge(challengeId, '验证通过');
-    const entry = await this.#finalizeLogin(res, epoch, { fenceId, signal });
+    const entry = await this.#finalizeLogin(res, epoch, { fence, signal, onCommit });
     return {
       authenticated: true,
       user: entry.user,
@@ -1173,7 +1296,7 @@ export class SessionPool {
     this.#revokeEpoch++;
     this.#activeLogouts++;
     try {
-      return await this.#withStore(() => this.#clearPersistedSessionUnlocked());
+      return await this.#withSessionLock(() => revokePersistedSession(this.secretStore, this.#secretKey('session'), { locked: true }));
     } finally {
       this.#activeLogouts--;
     }
@@ -1189,7 +1312,7 @@ export class SessionPool {
         return { closed };
       }
       const deleted = this.secretStore?.available
-        ? await this.#withStore(() => clearStoredCredentials(this.secretStore, this.#secretKey('password')))
+        ? await this.#withSessionLock(() => clearStoredCredentials(this.secretStore, this.#secretKey('password'), { locked: true }))
         : { deletedPassword: false, deletedSession: false };
       this.hasSavedPasswordCached = false;
       return { closed, ...deleted };

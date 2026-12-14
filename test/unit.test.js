@@ -1,9 +1,13 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { authLogin } from '../src/auth-login.js';
 import { normalizeConfig, resolveAccount } from '../src/config.js';
 import { parsePinentryOutput, parseOsascriptOutput, parsePinentryPassword, parseOsascriptPassword, headlessReason } from '../src/prompt.js';
 import { loginDescription, tokenUsername } from '../src/session.js';
-import { createMemorySecretStore } from '../src/secret-store.js';
+import { acquireSessionFenceState, createMemorySecretStore, createWindowsDpapiStore, parseFenceRecord, secretSlot } from '../src/secret-store.js';
 import { ASSET_ID, FP, RAW, makePool } from './helpers.js';
 
 // ---------- config ----------
@@ -1093,7 +1097,7 @@ test('P1-1：外部 CLI 注销前发起登录、注销后迟到保存被围栏�
 
   await brokerEnv.pool.logout();
   assert.equal(await store.has(storedKey('session')), false);
-  assert.equal(await store.has(storedKey('session-fence')), false);
+  assert.ok((parseFenceRecord(await store.get(storedKey('session-fence')))?.revokeGen ?? 0) >= 2);
 
   await assert.rejects(
     cliEnv.pool.completeOtpChallenge({ challengeId: ch.challengeId, code: '123456' }),
@@ -1227,4 +1231,225 @@ test('P1-2：迟到 401 不误删外部 --force 新写入的持久化会话（ch
   assert.equal(promptEnv.prompts(), 0);
   oldEnv.pool.closeAll('清理', { clearPersisted: false });
   promptEnv.pool.closeAll('清理', { clearPersisted: false });
+});
+
+function createMockDpapiExec({ onUnprotect } = {}) {
+  return async (_file, args, opts = {}) => {
+    const script = String(args[args.length - 1] ?? '');
+    const entropy = String(opts?.env?.JMS_MCP_ENTROPY ?? '');
+    const input = String(opts?.input ?? '');
+    if (script.includes('ProtectedData]::Protect')) {
+      const cipher = Buffer.from(`MOCK_DPAPI:${entropy}:${input}`, 'utf8').toString('base64');
+      return { ok: true, code: 0, stdout: cipher, stderr: '' };
+    }
+    if (script.includes('ProtectedData]::Unprotect')) {
+      if (onUnprotect) await onUnprotect({ entropy, input });
+      const decoded = Buffer.from(input.trim(), 'base64').toString('utf8');
+      const prefix = `MOCK_DPAPI:${entropy}:`;
+      if (!decoded.startsWith(prefix)) return { ok: false, code: 1, stdout: '', stderr: 'bad entropy' };
+      return { ok: true, code: 0, stdout: decoded.slice(prefix.length), stderr: '' };
+    }
+    throw new Error('测试期间禁止调用真实 PowerShell');
+  };
+}
+
+test('P1-1（R2）：拒绝恢复旧版无 fenceId / 无 revokeGen 会话，且外部注销后旧代会话不可恢复', async () => {
+  const store = createMemorySecretStore();
+  const now = 1_000_000;
+
+  // 1. 旧版无 fenceId / 无 revokeGen 会话：严禁恢复，且自动清理
+  await store.set(storedKey('session'), JSON.stringify({
+    token: 'legacy-unfenced-token',
+    user: 'alice',
+    baseUrl: 'https://koko.test',
+    readyAt: now,
+    expiresAt: now + 3600_000,
+  }));
+  const envLegacy = makePool({}, { secretStore: store, now: () => now + 1000 });
+  assert.equal(await envLegacy.pool.restoreSession(), false);
+  assert.equal(envLegacy.pool.hasValidSession(), false);
+  assert.equal(await store.has(storedKey('session')), false);
+
+  // 2. 仅有 R1 fenceId 但无正整数 revokeGen / sessionId 的旧会话：同样严禁恢复
+  await store.set(storedKey('session-fence'), 'r1-plain-fence');
+  await store.set(storedKey('session'), JSON.stringify({
+    sessionId: 'r1-sess',
+    fenceId: 'r1-plain-fence',
+    token: 'r1-token',
+    user: 'alice',
+    baseUrl: 'https://koko.test',
+    readyAt: now,
+    expiresAt: now + 3600_000,
+  }));
+  const envR1 = makePool({}, { secretStore: store, now: () => now + 1000 });
+  assert.equal(await envR1.pool.restoreSession(), false);
+  assert.equal(envR1.pool.hasValidSession(), false);
+  assert.equal(await store.has(storedKey('session')), false);
+
+  // 3. 发生注销升级 revokeGen 后，即便旧代完整会话残留在存储中，也不可恢复
+  const validEnv = makePool({}, { secretStore: store, now: () => now + 2000 });
+  await validEnv.pool.ensureLogin();
+  const oldGenRaw = await store.get(storedKey('session'));
+  const oldFenceRaw = await store.get(storedKey('session-fence'));
+  assert.ok(parseFenceRecord(oldFenceRaw)?.revokeGen >= 1);
+
+  await validEnv.pool.logout();
+  const afterFence = parseFenceRecord(await store.get(storedKey('session-fence')));
+  assert.ok(afterFence.revokeGen > parseFenceRecord(oldFenceRaw).revokeGen);
+
+  await store.set(storedKey('session'), oldGenRaw);
+  const envAfterRevoke = makePool({}, { secretStore: store, now: () => now + 3000 });
+  assert.equal(await envAfterRevoke.pool.restoreSession(), false);
+  assert.equal(envAfterRevoke.pool.hasValidSession(), false);
+  assert.equal(await store.has(storedKey('session')), false);
+});
+
+test('P1-2（R2）：跨进程互斥锁与原始密文比对彻底消除 401 读密文与删除之间的 TOCTOU 窗口', async (t) => {
+  const { JmsApiError } = await import('../src/jumpserver.js');
+  const dir = mkdtempSync(join(tmpdir(), 'jms-p12-toctou-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const cliStore = createWindowsDpapiStore({ dir, exec: createMockDpapiExec() });
+  await cliStore.set(storedKey('password'), 'pw-saved');
+
+  // 1. 建立初始持久化会话 S_old
+  const initEnv = makePool({}, { secretStore: cliStore });
+  await initEnv.pool.ensureLogin();
+  initEnv.pool.closeAll('cli-exit', { clearPersisted: false });
+
+  // 2. brokerStore 恢复 S_old 后遇到 401；在 PS_UNPROTECT 解密旧密文时精确拦截，同时发起外部 --force 登录写入 S_new
+  let interceptUnprotect = false;
+  const unprotectEntered = gate();
+  const unprotectRelease = gate();
+  const brokerStore = createWindowsDpapiStore({
+    dir,
+    exec: createMockDpapiExec({
+      onUnprotect: async () => {
+        if (!interceptUnprotect) return;
+        interceptUnprotect = false;
+        unprotectEntered.open();
+        await unprotectRelease.p;
+      },
+    }),
+  });
+
+  const brokerEnv = makePool({}, { secretStore: brokerStore });
+  await brokerEnv.pool.init();
+  const oldSessionId = brokerEnv.pool.sessions.get('login').sessionId;
+
+  let rejectOnce = true;
+  const origTok = brokerEnv.api.connectionToken.bind(brokerEnv.api);
+  brokerEnv.api.connectionToken = async (...args) => {
+    if (rejectOnce) {
+      rejectOnce = false;
+      interceptUnprotect = true;
+      throw new JmsApiError('JumpServer 登录态已失效', { code: 'unauthorized', status: 401 });
+    }
+    return origTok(...args);
+  };
+
+  const failingRun = brokerEnv.pool.run(brokerEnv.config.assets['web-1'], 'ops', 'id', 1000, { otpMode: 'challenge' });
+  await unprotectEntered.p;
+
+  // 在读旧密文与删除之间的窗口发起外部 --force 登录（受跨进程锁串行保护，等待 401 清理结束后安全写入 S_new）
+  let cliFinished = false;
+  const cliEnv = makePool({}, { secretStore: cliStore });
+  const cliInput = new (await import('node:stream')).PassThrough();
+  cliInput.end('123456\n');
+  const forceLoginPromise = authLogin({
+    config: cliEnv.config,
+    secretStore: cliStore,
+    pool: cliEnv.pool,
+    probeBroker: async () => null,
+    input: cliInput,
+    output: { write() { return true; } },
+    errOutput: { write() { return true; } },
+    force: true,
+  }).then((res) => {
+    cliFinished = true;
+    return res;
+  });
+
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(cliFinished, false); // 跨进程互斥锁阻止 --force 写盘与 401 解密/删除并发交错
+
+  unprotectRelease.open();
+  await assert.rejects(failingRun, (e) => e.code === 'unauthorized');
+  const loginRes = await forceLoginPromise;
+  assert.equal(loginRes.status, 'authenticated');
+  const newSessionId = cliEnv.pool.sessions.get('login').sessionId;
+  const newToken = cliEnv.pool.sessions.get('login').token;
+  assert.notEqual(newSessionId, oldSessionId);
+  cliEnv.pool.closeAll('cli-exit', { clearPersisted: false });
+
+  // S_new 完好保留在磁盘，broker 下次调用零弹窗懒加载 S_new 并成功执行
+  const persistedAfterForce = JSON.parse(await cliStore.get(storedKey('session')));
+  assert.equal(persistedAfterForce.sessionId, newSessionId);
+  const nextRes = await brokerEnv.pool.run(brokerEnv.config.assets['web-1'], 'ops', 'uptime', 1000, { otpMode: 'challenge' });
+  assert.equal(nextRes.exitCode, 0);
+  assert.equal(brokerEnv.api.tokens.at(-1).token, newToken);
+
+  // 3. 纵深防御：即使绕过锁在 PS_UNPROTECT 读旧密文之后直接替换磁盘 .dpapi 文件，delIfRawMatches 也绝不误删新文件
+  let injectRawSwap = false;
+  const swapEntered = gate();
+  const swapRelease = gate();
+  const outOfBandStore = createWindowsDpapiStore({
+    dir,
+    exec: createMockDpapiExec({
+      onUnprotect: async () => {
+        if (!injectRawSwap) return;
+        injectRawSwap = false;
+        swapEntered.open();
+        await swapRelease.p;
+      },
+    }),
+  });
+  const oobEnv = makePool({}, { secretStore: outOfBandStore });
+  await oobEnv.pool.init();
+  const oobOldId = oobEnv.pool.sessions.get('login').sessionId;
+  let oobReject = true;
+  const origOobTok = oobEnv.api.connectionToken.bind(oobEnv.api);
+  oobEnv.api.connectionToken = async (...args) => {
+    if (oobReject) {
+      oobReject = false;
+      injectRawSwap = true;
+      throw new JmsApiError('JumpServer 登录态已失效', { code: 'unauthorized', status: 401 });
+    }
+    return origOobTok(...args);
+  };
+  const oobRun = oobEnv.pool.run(oobEnv.config.assets['web-1'], 'ops', 'id', 1000, { otpMode: 'challenge' });
+  await swapEntered.p;
+
+  // 在读旧密文之后、unlink 之前，直接覆盖磁盘上的密文文件为 S_newer
+  const secretsDir = join(dir, 'secrets');
+  const pwHash = secretSlot(storedKey('password')).hash;
+  const fenceHash = secretSlot(storedKey('session-fence')).hash;
+  const [sessFile] = readdirSync(secretsDir).filter((n) => n !== `${pwHash}.dpapi` && n !== `${fenceHash}.dpapi`);
+  const fenceNow = parseFenceRecord(await cliStore.get(storedKey('session-fence')));
+  const newerPayload = JSON.stringify({
+    sessionId: 'sess-newer-oob',
+    sessionVersion: 99,
+    fenceId: fenceNow.fenceId,
+    revokeGen: fenceNow.revokeGen,
+    token: 'newer-oob-token',
+    user: 'alice',
+    baseUrl: 'https://koko.test',
+    readyAt: Date.now(),
+    expiresAt: Date.now() + 3600_000,
+  });
+  const protectedRes = await createMockDpapiExec()(null, ['ProtectedData]::Protect'], {
+    env: { JMS_MCP_ENTROPY: secretSlot(storedKey('session')).entropy },
+    input: Buffer.from(newerPayload, 'utf8').toString('base64'),
+  });
+  writeFileSync(join(secretsDir, sessFile), protectedRes.stdout + '\n');
+  assert.notEqual(oobOldId, 'sess-newer-oob');
+
+  swapRelease.open();
+  await assert.rejects(oobRun, (e) => e.code === 'unauthorized');
+  const diskAfterOob = JSON.parse(await cliStore.get(storedKey('session')));
+  assert.equal(diskAfterOob.sessionId, 'sess-newer-oob');
+  assert.equal(diskAfterOob.token, 'newer-oob-token');
+
+  brokerEnv.pool.closeAll('清理', { clearPersisted: false });
+  oobEnv.pool.closeAll('清理', { clearPersisted: false });
 });
