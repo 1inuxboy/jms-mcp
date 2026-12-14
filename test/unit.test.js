@@ -1029,3 +1029,202 @@ test('重登后再次收到 401 也清除持久化令牌，且不进行第三次
   assert.equal(await store.has(storedKey('session')), false);
   assert.equal(pool.status().length, 0);
 });
+
+test('P1-1：注销进行中（持久化删除尚未完成）并发 exec 与 restoreSession 严禁恢复旧令牌', async () => {
+  const { JmsService } = await import('../src/service.js');
+  const store = createMemorySecretStore();
+  const first = makePool({}, { secretStore: store });
+  await first.pool.ensureLogin();
+  first.pool.closeAll('重启', { clearPersisted: false });
+
+  const delStarted = gate();
+  const delResume = gate();
+  const origDel = store.del.bind(store);
+  store.del = async (key) => {
+    if (key.kind === 'session') {
+      delStarted.open();
+      await delResume.p;
+    }
+    return origDel(key);
+  };
+
+  const poolEnv = makePool({}, { secretStore: store });
+  await poolEnv.pool.init();
+  assert.equal(poolEnv.pool.hasValidSession(), true);
+
+  // 启动注销，在持久化删除完成前拦截（store 中旧 session 尚未被删）
+  const pLogout = poolEnv.pool.logout();
+  await delStarted.p;
+  assert.equal(await store.has(storedKey('session')), true);
+
+  // 注销进行中并发 restoreSession 与 challenge 模式 run/exec 均不得恢复旧令牌
+  assert.equal(await poolEnv.pool.restoreSession(), false);
+  assert.equal(poolEnv.pool.hasValidSession(), false);
+  await assert.rejects(
+    poolEnv.pool.run(poolEnv.config.assets['web-1'], 'ops', 'id', 1000, { otpMode: 'challenge' }),
+    (e) => e.code === 'unauthorized',
+  );
+  const svcExecPromise = new JmsService(poolEnv.config, poolEnv.pool).exec({ asset: 'web-1', command: 'id' }, { otpMode: 'challenge' });
+
+  delResume.open();
+  await pLogout;
+
+  const svcRes = await svcExecPromise;
+  assert.equal(svcRes.status, 'otp_required');
+  assert.deepEqual(poolEnv.allExecs(), []);
+  assert.equal(poolEnv.pool.hasValidSession(), false);
+  assert.equal(await store.has(storedKey('session')), false);
+
+  const afterLogout = makePool({}, { secretStore: store });
+  assert.equal(await afterLogout.pool.restoreSession(), false);
+  assert.equal(afterLogout.pool.hasValidSession(), false);
+});
+
+test('P1-1：外部 CLI 注销前发起登录、注销后迟到保存被围栏拒绝且不覆盖已注销态', async () => {
+  const store = createMemorySecretStore();
+  await store.set(storedKey('password'), 'pw-saved');
+
+  // 1. broker 已登录，外部 CLI 发起挑战（获取当前 fence），随后 broker 注销，再迟到完成 OTP 提交
+  const brokerEnv = makePool({}, { secretStore: store });
+  await brokerEnv.pool.ensureLogin();
+  const cliEnv = makePool({}, { secretStore: store });
+  const ch = await cliEnv.pool.beginOtpChallenge({ source: 'cli' }, { force: true });
+  assert.equal(ch.status, 'otp_required');
+
+  await brokerEnv.pool.logout();
+  assert.equal(await store.has(storedKey('session')), false);
+  assert.equal(await store.has(storedKey('session-fence')), false);
+
+  await assert.rejects(
+    cliEnv.pool.completeOtpChallenge({ challengeId: ch.challengeId, code: '123456' }),
+    (e) => e.code === 'revoked' && /已执行注销/.test(e.message),
+  );
+  assert.equal(cliEnv.pool.hasValidSession(), false);
+  assert.equal(await store.has(storedKey('session')), false);
+
+  // 2. 即使写入过程中并发发生了注销（写后复核围栏），也会自清理并拒绝覆盖已注销态
+  const cliEnv2 = makePool({}, { secretStore: store });
+  const ch2 = await cliEnv2.pool.beginOtpChallenge({ source: 'cli' }, { force: true });
+  const setStarted = gate();
+  const setResume = gate();
+  const origSet = store.set.bind(store);
+  store.set = async (key, value) => {
+    if (key.kind === 'session') {
+      setStarted.open();
+      await setResume.p;
+    }
+    return origSet(key, value);
+  };
+  const lateCommit = cliEnv2.pool.completeOtpChallenge({ challengeId: ch2.challengeId, code: '123456' });
+  await setStarted.p;
+  // 模拟另一进程在 set 落盘期间执行了注销
+  await origSet(storedKey('session-fence'), 'other-fence-after-relogin');
+  setResume.open();
+  await assert.rejects(lateCommit, (e) => e.code === 'revoked' && /已执行注销/.test(e.message));
+  assert.equal(await store.has(storedKey('session')), false);
+  assert.equal(cliEnv2.pool.hasValidSession(), false);
+});
+
+test('P1-2：真实定时回调到期仅清内存会话，绝不删除外部 --force 写入的新持久化会话', async () => {
+  const store = createMemorySecretStore();
+  await store.set(storedKey('password'), 'pw-saved');
+
+  // 使用真实 wall-clock 定时器（不使用 mock.timers），35ms 后真实触发过期回调
+  const oldEnv = makePool({ loginExpiresAt: Date.now() + 35 }, { secretStore: store });
+  await oldEnv.pool.ensureLogin();
+  assert.equal(oldEnv.pool.sessions.size, 1);
+
+  // 定时器触发前，外部 auth login --force 写入了新的持久化会话
+  const extEnv = makePool({ loginExpiresAt: Date.now() + 3600_000 }, { secretStore: store });
+  const ch = await extEnv.pool.beginOtpChallenge({ source: 'cli' }, { force: true });
+  await extEnv.pool.completeOtpChallenge({ challengeId: ch.challengeId, code: '123456' });
+  extEnv.pool.closeAll('cli-exit', { clearPersisted: false });
+  const expectedNewRaw = await store.get(storedKey('session'));
+  assert.ok(expectedNewRaw);
+
+  // 真实等待旧定时器回调执行完毕
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(oldEnv.pool.sessions.size, 0);
+  assert.equal(await store.get(storedKey('session')), expectedNewRaw);
+
+  // 旧 broker 内存清空后，下次命令可零弹窗懒加载新会话
+  const execRes = await oldEnv.pool.run(oldEnv.config.assets['web-1'], 'ops', 'id', 1000, { otpMode: 'challenge' });
+  assert.equal(execRes.exitCode, 0);
+  assert.equal(oldEnv.passwords(), 0);
+  assert.equal(oldEnv.prompts(), 1); // 仅初始登录时问过 1 次 OTP，懒加载新会话未再弹窗
+  oldEnv.pool.closeAll('清理', { clearPersisted: false });
+});
+
+test('P1-2：迟到 401 不误删外部 --force 新写入的持久化会话（challenge 与 prompt 双路径）', async () => {
+  const { JmsApiError } = await import('../src/jumpserver.js');
+  const store = createMemorySecretStore();
+  await store.set(storedKey('password'), 'pw-saved');
+
+  // 1. challenge 模式：旧会话在途申请 connectionToken 期间，外部 --force 写入新会话，随后旧请求收到 401
+  const oldEnv = makePool({}, { secretStore: store });
+  await oldEnv.pool.ensureLogin();
+  const tokStarted = gate();
+  const tokResume = gate();
+  let rejectNext401 = true;
+  const origTok = oldEnv.api.connectionToken.bind(oldEnv.api);
+  oldEnv.api.connectionToken = async (...args) => {
+    if (rejectNext401) {
+      rejectNext401 = false;
+      tokStarted.open();
+      await tokResume.p;
+      throw new JmsApiError('JumpServer 登录态已失效', { code: 'unauthorized', status: 401 });
+    }
+    return origTok(...args);
+  };
+
+  const pendingRun = oldEnv.pool.run(oldEnv.config.assets['web-1'], 'ops', 'id', 1000, { otpMode: 'challenge' });
+  await tokStarted.p;
+
+  const extEnv = makePool({}, { secretStore: store });
+  const ch = await extEnv.pool.beginOtpChallenge({ source: 'cli' }, { force: true });
+  await extEnv.pool.completeOtpChallenge({ challengeId: ch.challengeId, code: '123456' });
+  const newToken = extEnv.pool.sessions.get('login').token;
+  extEnv.pool.closeAll('cli-exit', { clearPersisted: false });
+  const newRaw = await store.get(storedKey('session'));
+
+  tokResume.open();
+  await assert.rejects(pendingRun, (e) => e.code === 'unauthorized');
+  assert.equal(oldEnv.pool.sessions.size, 0);
+  assert.equal(await store.get(storedKey('session')), newRaw);
+
+  // 下次 challenge 调用懒加载新会话并执行成功（零弹窗）
+  const nextRes = await oldEnv.pool.run(oldEnv.config.assets['web-1'], 'ops', 'uptime', 1000, { otpMode: 'challenge' });
+  assert.equal(nextRes.exitCode, 0);
+  assert.equal(oldEnv.api.tokens.at(-1).token, newToken);
+  assert.equal(oldEnv.prompts(), 1); // 仅初次登录 1 次，未再次弹窗
+
+  // 2. prompt 模式：旧会话遇到 401 时只清内存，不删新持久化会话，重试直接懒加载新会话（0 弹窗）
+  const promptEnv = makePool({ skipMfa: false }, { secretStore: store });
+  await promptEnv.pool.init();
+  const staleSession = promptEnv.pool.sessions.get('login');
+  assert.ok(staleSession);
+  const extEnv2 = makePool({}, { secretStore: store });
+  const ch2 = await extEnv2.pool.beginOtpChallenge({ source: 'cli' }, { force: true });
+  await extEnv2.pool.completeOtpChallenge({ challengeId: ch2.challengeId, code: '123456' });
+  const newerToken = extEnv2.pool.sessions.get('login').token;
+  extEnv2.pool.closeAll('cli-exit', { clearPersisted: false });
+  const newerRaw = await store.get(storedKey('session'));
+
+  let p401 = true;
+  const origPromptTok = promptEnv.api.connectionToken.bind(promptEnv.api);
+  promptEnv.api.connectionToken = async (...args) => {
+    if (p401) {
+      p401 = false;
+      throw new JmsApiError('JumpServer 登录态已失效', { code: 'unauthorized', status: 401 });
+    }
+    return origPromptTok(...args);
+  };
+  const promptRes = await promptEnv.pool.run(promptEnv.config.assets['web-1'], 'ops', 'id', 1000, { otpMode: 'prompt' });
+  assert.equal(promptRes.exitCode, 0);
+  assert.equal(await store.get(storedKey('session')), newerRaw);
+  assert.equal(promptEnv.api.tokens.at(-1).token, newerToken);
+  assert.equal(promptEnv.passwords(), 0);
+  assert.equal(promptEnv.prompts(), 0);
+  oldEnv.pool.closeAll('清理', { clearPersisted: false });
+  promptEnv.pool.closeAll('清理', { clearPersisted: false });
+});

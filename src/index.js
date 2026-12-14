@@ -118,7 +118,7 @@ export function inprocessBackend(config, deps) {
 }
 
 /** broker 后端：每次调用前确认 broker 在跑（必要时拉起或平滑换新） */
-export function brokerBackend({ cfgPath = configPath(), ensure = ensureBroker, call = request } = {}) {
+export function brokerBackend({ cfgPath = configPath(), ensure = ensureBroker, call = request, now = Date.now } = {}) {
   const ready = () => ensure({ configPath: cfgPath });
   return {
     list: async () => {
@@ -131,9 +131,11 @@ export function brokerBackend({ cfgPath = configPath(), ensure = ensureBroker, c
       // broker 指纹与当前代码/配置不符且仍有登录态：命令可能发往旧配置的环境，拒绝执行
       if (hello.stale) throw new Error('broker 运行的是旧代码或旧配置，且仍有登录态；为避免命令发往错误环境，已拒绝执行。请先执行 jms_logout，再重试');
       const otpMode = opts.otpMode ?? (hello.otpChannel && hello.otpChannel !== 'prompt' ? 'challenge' : 'prompt');
+      const timeoutMs = (args.timeout_sec ?? DEFAULT_TIMEOUT_SEC) * 1000 + (otpMode === 'prompt' ? LOGIN_BUDGET_MS : CHALLENGE_IPC_OVERHEAD_MS);
       const callOpts = {
         expectedBuildId: hello.buildId,
-        timeoutMs: (args.timeout_sec ?? DEFAULT_TIMEOUT_SEC) * 1000 + (otpMode === 'prompt' ? LOGIN_BUDGET_MS : CHALLENGE_IPC_OVERHEAD_MS),
+        timeoutMs,
+        deadlineAt: opts.deadlineAt ?? (now() + timeoutMs),
         ...(otpMode !== 'prompt' ? { options: { otpMode } } : {}),
       };
       return call('exec', args, callOpts);
@@ -168,9 +170,9 @@ export function buildServer(backend, { now = Date.now, autoDeclineMs = AUTO_DECL
     title: '经 JumpServer 在资产上执行命令',
     description: [
       '经 JumpServer KoKo 在指定资产上执行一条非交互 shell 命令，返回 stdout/stderr/退出码。',
-      '每条命令都会被 JumpServer 审计。若本机尚无有效登录态且系统凭据库已有保存密码：',
-      '支持原生表单（MCP Elicitation）的客户端会直接弹出 6 位动态码填空卡片；其余客户端（如手机端、Antigravity、Codex）会立即返回 status="otp_required" 与 challengeId，此时请向用户展示触发信息并请用户回复 6 位一次性动态码，再调用 jms_verify_otp 后重新执行本命令。',
-      '若配置为纯桌面弹窗（otpChannel="prompt"）或尚未托管密码，则在电脑桌面弹窗输入。严禁通过聊天索要 JumpServer 登录密码或 TOTP 种子。',
+      '每条命令都会被 JumpServer 审计。若本机尚无有效登录态：',
+      '在 challenge 模式（otpChannel="auto" 或 "chat"，默认）下且系统凭据库已保存密码时，支持原生表单（MCP Elicitation）的客户端会直接弹出 6 位动态码填空卡片，其余客户端（如手机端、Antigravity、Codex）会立即返回 status="otp_required" 与 challengeId，此时请向用户展示触发信息并请用户回复 6 位一次性动态码，再调用 jms_verify_otp 后重新执行本命令；',
+      '若 challenge 模式下尚未托管密码、防重放锁已触发或遇到 401 失效，会直接报错并指引在终端执行 auth save / auth login，绝不静默弹窗；仅当配置为纯桌面弹窗（otpChannel="prompt" 或 auth.mode="interactive"）时才在电脑桌面弹窗输入。严禁通过聊天索要 JumpServer 登录密码或 TOTP 种子。',
       '登录态有效期内（最长 24 小时），所有已授权资产与账号（含特权账号）均可直接使用，无需再次验证。',
       '命令之间不保留 cwd 和环境变量；不支持 vim/top 等交互程序。',
       '默认使用非特权账号；特权账号需显式传 account 并设 privileged=true，仅在用户明确要求时使用。',

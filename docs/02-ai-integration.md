@@ -55,8 +55,10 @@
 - **已托管密码且 `otpChannel="auto"`（默认，适配手机端 / Claude Code / Codex / Antigravity）**：
   - 客户端支持 MCP Form Elicitation 时，直接在客户端弹出原生动态码填空卡片（动态码不进入大模型上下文），提交后自动继续执行命令。
   - 客户端不支持 Elicitation 或自动拒绝（如部分 Codex 版本、Antigravity、Orca 手机端）时，`jms_exec` 立即返回 `status="otp_required"`（不卡死等待看不见的桌面弹窗）。AI 向用户展示触发信息（用户、入口、目标资产与账号），待用户回复 6 位动态码后调用 `jms_verify_otp`，再继续执行命令。
-- **纯桌面弹窗（`otpChannel="prompt"`）或尚未托管密码**：
-  - 在电脑桌面弹窗输入；**JumpServer 登录密码和 TOTP 种子永远不走聊天或表单**。若在 Web 修改了密码导致本机托管密码失效，需先在电脑终端执行 `node src/cli.js auth save` 更新。
+- **challenge 模式下尚未托管密码、防重放锁已触发或遇到 401 失效**：
+  - 直接报错并指引在电脑终端执行 `node src/cli.js auth save` / `node src/cli.js auth login`，**绝不静默弹出桌面密码框**。
+- **纯桌面弹窗模式（`otpChannel="prompt"` 或 `auth.mode="interactive"`）**：
+  - 在电脑桌面弹窗输入；**JumpServer 登录密码和 TOTP 种子永远不走聊天或表单**。若在 Web 修改了密码导致本机托管密码失效，需先在电脑终端执行 `node src/cli.js auth save` 更新或按弹窗指引重输。
 - 登录一次后，登录态在本机所有 AI 会话间共享，有效期内**连接任何资产、任何账号（含特权账号）都不再验证**；开启 `persistSession` 后，有效期内重启或修改资产配置也不再重登。
 - 每条命令内部会申请一个一次性连接令牌，再连 KoKo 执行，结束即断开。这是内部细节，不需要也不应该由 AI 处理。
 

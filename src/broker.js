@@ -11,6 +11,29 @@ import { SessionPool } from './session.js';
 
 const IDLE_EXIT_MS = 10 * 60_000;
 
+export const PUBLIC_ERROR_CODES = new Set([
+  'unauthorized',
+  'no_saved_password',
+  'timeout',
+  'aborted',
+  'prompt_timeout',
+  'password_failed',
+  'mfa_failed',
+  'mfa_unsupported',
+  'network',
+  'perm_account_invalid',
+  'bad_response',
+  'EAUTH',
+  'ESTALE',
+  'EBUSY',
+  'ETIMEDOUT',
+]);
+
+export function publicErrorCode(err) {
+  const raw = err?.code === 'ABORT_ERR' ? 'aborted' : err?.code;
+  return typeof raw === 'string' && PUBLIC_ERROR_CODES.has(raw) ? raw : 'EBROKER';
+}
+
 function sameToken(a, b) {
   const x = Buffer.from(String(a ?? ''));
   const y = Buffer.from(String(b ?? ''));
@@ -64,7 +87,7 @@ export async function startBroker(opts = {}) {
   let busy = 0;
   let stopping = false;
 
-  const handle = async (msg) => {
+  const handle = async (msg, reqCtx = {}) => {
     if (!sameToken(msg.token, token)) return { ok: false, code: 'EAUTH', error: '令牌不匹配' };
     if (msg.expectedBuildId !== undefined && msg.expectedBuildId !== id) {
       return { ok: false, code: 'ESTALE', error: 'broker 配置或代码已变化，请重新调用' };
@@ -90,7 +113,15 @@ export async function startBroker(opts = {}) {
         if (!service.pool.hasValidSession()) await service.pool.restoreSession();
         return { ok: true, result: { ...service.list(), broker: { pid: process.pid, buildId: id } } };
       case 'exec':
-        return { ok: true, result: await service.exec(msg.args ?? {}, msg.options ?? {}) };
+        return {
+          ok: true,
+          result: await service.exec(msg.args ?? {}, {
+            ...(msg.options ?? {}),
+            signal: reqCtx.signal,
+            deadlineAt: reqCtx.deadlineAt,
+            onDispatched: reqCtx.onDispatched,
+          }),
+        };
       case 'verify_otp':
         return { ok: true, result: await service.verifyOtp(msg.args ?? {}) };
       case 'cancel_otp':
@@ -118,19 +149,50 @@ export async function startBroker(opts = {}) {
   };
 
   const server = createServer((sock) => {
-    sock.on('error', () => {});
+    let disconnected = false;
+    const markDisconnected = () => { disconnected = true; };
+    sock.on('close', markDisconnected);
+    sock.on('error', markDisconnected);
     sock.on('data', lineReader(async (line) => {
       busy++;
+      const reqAc = new AbortController();
+      const onSockClose = () => {
+        if (!reqAc.signal.aborted) {
+          reqAc.abort(Object.assign(new Error('客户端 IPC 连接已断开'), { code: 'aborted' }));
+        }
+      };
+      if (disconnected || sock.destroyed) onSockClose();
+      else {
+        sock.once('close', onSockClose);
+        sock.once('error', onSockClose);
+      }
+
       let reply;
       try {
-        reply = await handle(JSON.parse(line));
+        const msg = JSON.parse(line);
+        const deadlineAt = Number.isFinite(msg?.deadlineAt) ? msg.deadlineAt : undefined;
+        const onDispatched = () => {
+          if (!sock.destroyed && !disconnected) {
+            try { sock.write(JSON.stringify({ event: 'dispatched' }) + '\n'); } catch { /* ignore */ }
+          }
+        };
+        reply = await handle(msg, { signal: reqAc.signal, deadlineAt, onDispatched });
       } catch (e) {
-        reply = { ok: false, error: e.message };
+        reply = {
+          ok: false,
+          code: publicErrorCode(e),
+          error: String(e?.message || 'broker 内部错误'),
+          ...(e?.dispatched === true ? { dispatched: true } : {}),
+        };
       } finally {
+        sock.off('close', onSockClose);
+        sock.off('error', onSockClose);
         busy--;
         lastActivity = Date.now();
       }
-      if (!sock.destroyed) sock.write(JSON.stringify(reply) + '\n');
+      if (!sock.destroyed && !disconnected) {
+        try { sock.write(JSON.stringify(reply) + '\n'); } catch { /* ignore */ }
+      }
     }));
   });
 

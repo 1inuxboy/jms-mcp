@@ -265,10 +265,13 @@ export async function clearStoredCredentials(store, { baseUrl, user }) {
     await store.del({ ...key, kind: 'password-attempt' });
     return deleted;
   };
-  const [session, password] = await Promise.allSettled([
-    store.del({ ...key, kind: 'session' }), removePassword(),
+  const [session, fence, password] = await Promise.allSettled([
+    store.del({ ...key, kind: 'session' }),
+    store.del({ ...key, kind: 'session-fence' }),
+    removePassword(),
   ]);
   if (session.status === 'rejected') throw session.reason;
+  if (fence.status === 'rejected') throw fence.reason;
   if (password.status === 'rejected') throw password.reason;
   return { deletedPassword: password.value, deletedSession: session.value };
 }

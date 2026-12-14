@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { authIdentityOf, normalizeConfig } from '../src/config.js';
 import { endpoint, lineReader } from '../src/ipc.js';
-import { createWindowsDpapiStore, secretSlot } from '../src/secret-store.js';
+import { createMacKeychainStore, createWindowsDpapiStore, secretSlot } from '../src/secret-store.js';
 
 const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const exec = promisify(execFile);
@@ -22,25 +22,183 @@ const RAW = {
 const config = normalizeConfig(RAW);
 const authIdentity = authIdentityOf(config);
 
-function setup(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'jms-cli-'));
+function mockDpapiExec(_file, args, opts = {}) {
+  const script = String(args[args.length - 1] ?? '');
+  const entropy = String(opts?.env?.JMS_MCP_ENTROPY ?? '');
+  const input = String(opts?.input ?? '');
+  if (script.includes('ProtectedData]::Protect')) {
+    const cipher = Buffer.from(`MOCK_DPAPI:${entropy}:${input}`, 'utf8').toString('base64');
+    return Promise.resolve({ ok: true, code: 0, stdout: cipher, stderr: '' });
+  }
+  if (script.includes('ProtectedData]::Unprotect')) {
+    const decoded = Buffer.from(input.trim(), 'base64').toString('utf8');
+    const prefix = `MOCK_DPAPI:${entropy}:`;
+    if (!decoded.startsWith(prefix)) {
+      return Promise.resolve({ ok: false, code: 1, stdout: '', stderr: 'bad entropy' });
+    }
+    return Promise.resolve({ ok: true, code: 0, stdout: decoded.slice(prefix.length), stderr: '' });
+  }
+  return Promise.reject(new Error('测试期间禁止调用真实 PowerShell'));
+}
+
+function createMockSecurityExec(keychainFile) {
+  const readDb = () => {
+    if (!existsSync(keychainFile)) return {};
+    try { return JSON.parse(readFileSync(keychainFile, 'utf8')); } catch { return {}; }
+  };
+  const writeDb = (db) => writeFileSync(keychainFile, JSON.stringify(db));
+  const unquote = (s) => s.replace(/\\(.)/g, '$1');
+
+  return async (_file, args, opts = {}) => {
+    const db = readDb();
+    if (args[0] === '-i') {
+      const m = /^add-generic-password( -U)? -s "((?:\\.|[^"])*)" -a "((?:\\.|[^"])*)" -w "((?:\\.|[^"])*)"\r?\n?$/.exec(String(opts.input ?? ''));
+      if (!m) return { ok: false, code: 1, stdout: '', stderr: 'bad security -i command' };
+      const update = Boolean(m[1]);
+      const key = `${unquote(m[2])}\0${unquote(m[3])}`;
+      if (!update && db[key] !== undefined) {
+        return { ok: false, code: 45, stdout: '', stderr: 'add-generic-password: returned -25299\n' };
+      }
+      db[key] = unquote(m[4]);
+      writeDb(db);
+      return { ok: true, code: 0, stdout: '', stderr: '' };
+    }
+    if (args[0] === 'find-generic-password') {
+      const key = `${args[2]}\0${args[4]}`;
+      if (db[key] === undefined) return { ok: false, code: 44, stdout: '', stderr: 'could not be found' };
+      return { ok: true, code: 0, stdout: args.includes('-w') ? `${db[key]}\n` : 'keychain: "mock.keychain-db"\n', stderr: '' };
+    }
+    if (args[0] === 'delete-generic-password') {
+      const key = `${args[2]}\0${args[4]}`;
+      if (db[key] === undefined) return { ok: false, code: 44, stdout: '', stderr: 'could not be found' };
+      delete db[key];
+      writeDb(db);
+      return { ok: true, code: 0, stdout: '', stderr: '' };
+    }
+    throw new Error(`测试期间禁止调用真实 security 参数: ${args.join(' ')}`);
+  };
+}
+
+function setup(t, { platform = process.platform } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'jc-'));
+  const home = join(dir, 'home');
+  mkdirSync(home, { recursive: true });
   const path = join(dir, 'config.json');
+  const keychainFile = join(dir, 'mock-keychain.json');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const env = { ...process.env, JMS_MCP_CONFIG: path, JMS_MCP_RUNTIME_DIR: dir };
-  // CLI 清理只需要 IPC 和文件。禁止子进程调用真实 macOS Keychain。
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    JMS_MCP_CONFIG: path,
+    JMS_MCP_RUNTIME_DIR: dir,
+    JMS_TEST_PLATFORM: platform,
+    JMS_TEST_KEYCHAIN_FILE: keychainFile,
+  };
+  // 纯 mock 隔离：允许模拟平台分支与内存/临时凭据库，严格禁止调用真实 DPAPI/Keychain/弹窗进程。
   const guard = encodeURIComponent(`
     import cp from 'node:child_process';
+    import fs from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
-    cp.execFile = () => { throw new Error('测试期间禁止调用系统凭据程序'); };
+
+    const targetPlatform = process.env.JMS_TEST_PLATFORM;
+    if (targetPlatform && targetPlatform !== process.platform) {
+      Object.defineProperty(process, 'platform', { value: targetPlatform, configurable: true });
+    }
+
+    const keychainFile = process.env.JMS_TEST_KEYCHAIN_FILE;
+    const unquote = (s) => s.replace(/\\\\(.)/g, '$1');
+    const readDb = () => {
+      if (!keychainFile || !fs.existsSync(keychainFile)) return {};
+      try { return JSON.parse(fs.readFileSync(keychainFile, 'utf8')); } catch { return {}; }
+    };
+    const writeDb = (db) => fs.writeFileSync(keychainFile, JSON.stringify(db));
+
+    function fakeChild(handler) {
+      let input = '';
+      return {
+        stdin: {
+          on() {},
+          end(chunk) {
+            if (chunk !== undefined) input += String(chunk);
+            queueMicrotask(() => handler(input));
+          },
+        },
+      };
+    }
+
+    cp.execFile = (file, args = [], opts = {}, cb) => {
+      const done = typeof opts === 'function' ? opts : cb;
+      const options = typeof opts === 'function' ? {} : opts;
+      if (process.platform === 'win32' && /powershell\\.exe$/i.test(String(file))) {
+        return fakeChild((input) => {
+          const script = String(args[args.length - 1] ?? '');
+          const entropy = String(options?.env?.JMS_MCP_ENTROPY ?? '');
+          if (script.includes('ProtectedData]::Protect')) {
+            const cipher = Buffer.from('MOCK_DPAPI:' + entropy + ':' + input, 'utf8').toString('base64');
+            done(null, cipher, '');
+            return;
+          }
+          if (script.includes('ProtectedData]::Unprotect')) {
+            const decoded = Buffer.from(input.trim(), 'base64').toString('utf8');
+            const prefix = 'MOCK_DPAPI:' + entropy + ':';
+            if (!decoded.startsWith(prefix)) {
+              done(Object.assign(new Error('bad entropy'), { code: 1 }), '', 'bad entropy');
+              return;
+            }
+            done(null, decoded.slice(prefix.length), '');
+            return;
+          }
+          done(new Error('测试期间禁止调用真实 PowerShell'), '', '');
+        });
+      }
+      if (process.platform === 'darwin' && String(file) === '/usr/bin/security') {
+        return fakeChild((input) => {
+          const db = readDb();
+          if (args[0] === '-i') {
+            const m = /^add-generic-password( -U)? -s "((?:\\\\.|[^"])*)" -a "((?:\\\\.|[^"])*)" -w "((?:\\\\.|[^"])*)"\\r?\\n?$/.exec(input);
+            if (!m) { done(Object.assign(new Error('bad cmd'), { code: 1 }), '', 'bad cmd'); return; }
+            const update = Boolean(m[1]);
+            const key = unquote(m[2]) + '\\0' + unquote(m[3]);
+            if (!update && db[key] !== undefined) {
+              done(Object.assign(new Error('dup'), { code: 45 }), '', 'add-generic-password: returned -25299\\n');
+              return;
+            }
+            db[key] = unquote(m[4]);
+            writeDb(db);
+            done(null, '', '');
+            return;
+          }
+          if (args[0] === 'find-generic-password') {
+            const key = args[2] + '\\0' + args[4];
+            if (db[key] === undefined) { done(Object.assign(new Error('not found'), { code: 44 }), '', 'could not be found'); return; }
+            done(null, args.includes('-w') ? db[key] + '\\n' : 'keychain: "mock.keychain-db"\\n', '');
+            return;
+          }
+          if (args[0] === 'delete-generic-password') {
+            const key = args[2] + '\\0' + args[4];
+            if (db[key] === undefined) { done(Object.assign(new Error('not found'), { code: 44 }), '', 'could not be found'); return; }
+            delete db[key];
+            writeDb(db);
+            done(null, '', '');
+            return;
+          }
+          done(new Error('测试期间禁止调用真实 security'), '', '');
+        });
+      }
+      throw new Error('测试期间禁止调用系统凭据程序: ' + file);
+    };
     syncBuiltinESMExports();
   `);
   const run = (...args) => exec(process.execPath, ['--import', 'data:text/javascript,' + guard, cli, ...args], {
     env, timeout: 5000, windowsHide: true,
   });
-  return { dir, path, run };
+  const dpapiStore = () => createWindowsDpapiStore({ dir, exec: mockDpapiExec });
+  const keychainStore = () => createMacKeychainStore({ exec: createMockSecurityExec(keychainFile) });
+  return { dir, path, keychainFile, run, dpapiStore, keychainStore };
 }
 
-async function serve(t, dir, handle) {
+async function serve(t, dir, handle, platform = process.platform) {
   const messages = [];
   const server = createServer((socket) => {
     socket.on('data', lineReader((line) => {
@@ -50,7 +208,7 @@ async function serve(t, dir, handle) {
       socket.end(reply ? JSON.stringify(reply) + '\n' : undefined);
     }));
   });
-  server.listen(endpoint(dir));
+  server.listen(endpoint(dir, platform));
   await once(server, 'listening');
   t.after(() => server.listening && new Promise((resolve) => server.close(resolve)));
   return messages;
@@ -63,28 +221,32 @@ test('CLI 离线 stop：无配置时成功，配置损坏时失败', async (t) =
   await assert.rejects(run('stop'), { code: 1, stderr: /JSON 格式无效/ });
 });
 
-test('CLI 离线 stop：无法删除 DPAPI 登录态时以失败退出', { skip: process.platform !== 'win32' }, async (t) => {
-  const { dir, path, run } = setup(t);
+test('CLI 离线 stop：无法删除 DPAPI 登录态时以失败退出（win32 模拟）', async (t) => {
+  const { dir, path, run } = setup(t, { platform: 'win32' });
   writeFileSync(path, JSON.stringify(RAW));
   const slot = secretSlot({ baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'session' });
   mkdirSync(join(dir, 'secrets', slot.hash + '.dpapi'), { recursive: true });
   await assert.rejects(run('stop'), { code: 1, stderr: /EPERM|EISDIR|EACCES/, stdout: '' });
 });
 
-test('CLI 离线 auth status 与 clear：显示并清除已停用的托管密码', { skip: process.platform !== 'win32' }, async (t) => {
-  const { dir, path, run } = setup(t);
-  writeFileSync(path, JSON.stringify(RAW));
-  const store = createWindowsDpapiStore({ dir });
-  const key = { baseUrl: config.jumpserver.baseUrl, user: config.user };
-  await store.set({ ...key, kind: 'password' }, 'fixture-only');
-  await store.set({ ...key, kind: 'password-attempt' }, 'fixture-attempt');
-  const status = await run('auth', 'status');
-  assert.doesNotMatch(status.stdout, /fixture-only|fixture-attempt/);
-  assert.equal(JSON.parse(status.stdout).savedPasswordBlocked, true);
-  const cleared = await run('auth', 'clear');
-  assert.deepEqual(JSON.parse(cleared.stdout), { deletedPassword: true, deletedSession: false, brokerLoggedOut: false });
-  assert.equal(await store.has({ ...key, kind: 'password-attempt' }), false);
-  assert.equal(await store.has({ ...key, kind: 'password' }), false);
+test('CLI 离线 auth status 与 clear：win32 与 darwin 模拟下均纯 mock 运行并清除托管密码', async (t) => {
+  for (const platform of ['win32', 'darwin']) {
+    const { path, run, dpapiStore, keychainStore } = setup(t, { platform });
+    writeFileSync(path, JSON.stringify(RAW));
+    const store = platform === 'win32' ? dpapiStore() : keychainStore();
+    const key = { baseUrl: config.jumpserver.baseUrl, user: config.user };
+    await store.set({ ...key, kind: 'password' }, 'fixture-only');
+    await store.set({ ...key, kind: 'password-attempt' }, 'fixture-attempt');
+    const status = await run('auth', 'status');
+    assert.doesNotMatch(status.stdout, /fixture-only|fixture-attempt/);
+    const parsedStatus = JSON.parse(status.stdout);
+    assert.equal(parsedStatus.secretStore.backend, platform === 'win32' ? 'windows-dpapi' : 'macos-keychain');
+    assert.equal(parsedStatus.savedPasswordBlocked, true);
+    const cleared = await run('auth', 'clear');
+    assert.deepEqual(JSON.parse(cleared.stdout), { deletedPassword: true, deletedSession: false, brokerLoggedOut: false });
+    assert.equal(await store.has({ ...key, kind: 'password-attempt' }), false);
+    assert.equal(await store.has({ ...key, kind: 'password' }), false);
+  }
 });
 
 test('CLI 在线 auth clear：由匹配身份的 broker 删除并返回实际结果', async (t) => {
@@ -133,18 +295,25 @@ test('CLI help 与 auth login 参数校验（无需配置文件）', async (t) =
   await assert.rejects(run('auth', 'login', '--unknown-flag'), { code: 1, stderr: /未知选项/ });
 });
 
-test('CLI auth login：缺托管密码（及 win32 锁冲突）时安全退出并引导 auth save，不触发弹窗', async (t) => {
-  const { dir, path, run } = setup(t);
-  writeFileSync(path, JSON.stringify(RAW));
-  await assert.rejects(run('auth', 'login'), { code: 1, stderr: /未找到.*auth save/, stdout: '' });
+test('CLI auth login：Windows / macOS / Linux 模拟分支下缺密、锁冲突与无凭据库均正确报错且不弹窗', async (t) => {
+  for (const platform of ['win32', 'darwin']) {
+    const { path, run, dpapiStore, keychainStore } = setup(t, { platform });
+    writeFileSync(path, JSON.stringify(RAW));
+    await assert.rejects(run('auth', 'login'), { code: 1, stderr: /未找到.*auth save/, stdout: '' });
 
-  if (process.platform === 'win32') {
-    const store = createWindowsDpapiStore({ dir });
+    const store = platform === 'win32' ? dpapiStore() : keychainStore();
     const key = { baseUrl: config.jumpserver.baseUrl, user: config.user };
     await store.set({ ...key, kind: 'password' }, 'fixture-only');
     await store.set({ ...key, kind: 'password-attempt' }, 'fixture-lock');
     await assert.rejects(run('auth', 'login'), { code: 1, stderr: /防重放锁定.*auth save/, stdout: '' });
   }
+
+  // 非 Windows / 非 macOS（linux）分支：无系统凭据库，auth status 返回 available=false，auth login 直接安全退出
+  const { path: linuxPath, run: runLinux } = setup(t, { platform: 'linux' });
+  writeFileSync(linuxPath, JSON.stringify(RAW));
+  const linuxStatus = JSON.parse((await runLinux('auth', 'status')).stdout);
+  assert.deepEqual(linuxStatus.secretStore, { backend: 'none', available: false });
+  await assert.rejects(runLinux('auth', 'login'), { code: 1, stderr: /当前平台不支持系统凭据库/, stdout: '' });
 });
 
 test('CLI auth login：运行中的 mock broker 已有有效登录态时直接输出有效期并退出 0', async (t) => {
@@ -163,21 +332,28 @@ test('CLI auth login：运行中的 mock broker 已有有效登录态时直接�
   assert.deepEqual(messages.map((m) => m.op), ['hello', 'list']);
 });
 
-test('CLI auth login：win32 下已有有效 DPAPI 登录态时直接短路退出 0（不发网络请求）', { skip: process.platform !== 'win32' }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'jms-cli-dpapi-'));
-  const path = join(dir, 'config.json');
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(path, JSON.stringify(RAW));
-  const store = createWindowsDpapiStore({ dir });
-  const now = Date.now();
-  const expiresAt = now + 3600_000;
-  await store.set(
-    { baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'session' },
-    JSON.stringify({ token: 'fixture-token', user: config.user, baseUrl: config.jumpserver.baseUrl, readyAt: now, expiresAt }),
-  );
-  const env = { ...process.env, JMS_MCP_CONFIG: path, JMS_MCP_RUNTIME_DIR: dir };
-  const res = await exec(process.execPath, [cli, 'auth', 'login'], { env, timeout: 10_000, windowsHide: true });
-  assert.match(res.stdout, /无需重新登录/);
-  assert.match(res.stdout, /windows-dpapi/);
-  assert.doesNotMatch(res.stdout, /fixture-token/);
+test('CLI auth login：win32 与 darwin 模拟下已有有效持久化登录态时直接短路退出 0（纯 mock 隔离）', async (t) => {
+  for (const [platform, backend] of [['win32', 'windows-dpapi'], ['darwin', 'macos-keychain']]) {
+    const { path, run, dpapiStore, keychainStore } = setup(t, { platform });
+    writeFileSync(path, JSON.stringify(RAW));
+    const store = platform === 'win32' ? dpapiStore() : keychainStore();
+    const now = Date.now();
+    const expiresAt = now + 3600_000;
+    const keyBase = { baseUrl: config.jumpserver.baseUrl, user: config.user };
+    await store.set({ ...keyBase, kind: 'session-fence' }, 'fence-cli-1');
+    await store.set(
+      { ...keyBase, kind: 'session' },
+      JSON.stringify({ sessionId: 'sess-cli-1', fenceId: 'fence-cli-1', token: 'fixture-token', user: config.user, baseUrl: config.jumpserver.baseUrl, readyAt: now, expiresAt }),
+    );
+    const res = await run('auth', 'login');
+    assert.match(res.stdout, /无需重新登录/);
+    assert.match(res.stdout, new RegExp(backend));
+    assert.doesNotMatch(res.stdout, /fixture-token/);
+
+    // 已撤销 fence 的残留记录不会被 auth status 误报为有效，也不会让 auth login 短路
+    await store.del({ ...keyBase, kind: 'session-fence' });
+    const status = JSON.parse((await run('auth', 'status')).stdout);
+    assert.equal(status.savedSession, null);
+    await assert.rejects(run('auth', 'login'), { code: 1, stderr: /未找到.*auth save/ });
+  }
 });

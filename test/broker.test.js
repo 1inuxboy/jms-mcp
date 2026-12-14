@@ -2,10 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { fstatSync, mkdtempSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startBroker } from '../src/broker.js';
-import { buildId, ensureBroker, request, spawnBroker, tokenPath } from '../src/ipc.js';
+import { buildId, endpoint, ensureBroker, request, spawnBroker, tokenPath } from '../src/ipc.js';
 import { CHALLENGE_IPC_OVERHEAD_MS, brokerBackend, inprocessBackend } from '../src/index.js';
 import { authLogin } from '../src/auth-login.js';
 import { authIdentityOf } from '../src/config.js';
@@ -434,4 +435,182 @@ test('spawnBroker：child.unref() 后及 spawn 异常时均立即关闭父进程
     },
   }), /模拟 spawn 失败/);
   assert.throws(() => fstatSync(failedFd), (e) => e.code === 'EBADF');
+});
+
+test('P1-3：API 或 SSH 建连超过 deadline 或客户端断开时立即中止，确认零远端命令下发', async (t) => {
+  const store = createMemorySecretStore();
+  const dir = mkdtempSync(join(tmpdir(), 'jms-p13-pre-'));
+  const cfgPath = join(dir, 'config.json');
+  writeFileSync(cfgPath, JSON.stringify(RAW));
+
+  const { pool, config, api, clients } = makePool({}, { secretStore: store });
+  const b = await startBroker({ dir, cfgPath, service: new JmsService(config, pool), log: () => {}, exit: () => {} });
+  t.after(async () => { await b.stop('测试结束', { clearPersisted: false }); rmSync(dir, { recursive: true, force: true }); });
+
+  // 先建立有效登录态并完成首次 hostname 核对
+  await request('exec', { asset: 'web-1', command: 'echo warmup' }, { dir });
+  const beforeCount = clients.flatMap((c) => c.execs).length;
+
+  // 1. connectionToken 慢于 deadline：客户端超时且 broker 在建连前中止，不连 SSH、不下发任何命令
+  const origConnToken = api.connectionToken.bind(api);
+  api.connectionToken = async (...args) => {
+    await sleep(140);
+    return origConnToken(...args);
+  };
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'echo should-not-run-1' }, { dir, timeoutMs: 35 }),
+    (e) => (e.code === 'ETIMEDOUT' || e.code === 'timeout') && e.dispatched === false,
+  );
+  await sleep(160);
+  assert.equal(clients.flatMap((c) => c.execs).length, beforeCount);
+
+  // 2. SSH 握手慢于 deadline：未进入 execOnce 即中止并关闭连接，零命令下发
+  api.connectionToken = origConnToken;
+  const origFactory = pool.clientFactory;
+  pool.clientFactory = () => {
+    const c = origFactory();
+    const origConnect = c.connect.bind(c);
+    c.connect = (opts) => setTimeout(() => origConnect(opts), 140);
+    return c;
+  };
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'echo should-not-run-2' }, { dir, timeoutMs: 35 }),
+    (e) => (e.code === 'ETIMEDOUT' || e.code === 'timeout') && e.dispatched === false,
+  );
+  await sleep(180);
+  assert.equal(clients.flatMap((c) => c.execs).length, beforeCount);
+  assert.ok(clients.every((c) => c.ended));
+
+  // 3. 客户端 socket 在慢请求期间主动断开：broker 收到 close/AbortSignal 后不向远端下发命令
+  pool.clientFactory = origFactory;
+  const tokGate = new EventEmitter();
+  api.connectionToken = async (...args) => {
+    tokGate.emit('entered');
+    await once(tokGate, 'release');
+    return origConnToken(...args);
+  };
+  const entered = once(tokGate, 'entered');
+  const sock = connect(endpoint(dir));
+  await once(sock, 'connect');
+  sock.write(JSON.stringify({
+    token: b.token,
+    op: 'exec',
+    args: { asset: 'web-1', command: 'echo should-not-run-3' },
+    deadlineAt: Date.now() + 5_000,
+  }) + '\n');
+  await entered;
+  sock.destroy();
+  await sleep(25);
+  tokGate.emit('release');
+  await sleep(30);
+  assert.equal(clients.flatMap((c) => c.execs).length, beforeCount);
+
+  // 4. 请求携带已过期的 deadlineAt 时直接被拒绝且不下发远端命令
+  api.connectionToken = origConnToken;
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'echo should-not-run-4' }, { dir, timeoutMs: 500, deadlineAt: Date.now() - 10 }),
+    (e) => (e.code === 'timeout' || e.code === 'ETIMEDOUT') && e.dispatched === false,
+  );
+  assert.equal(clients.flatMap((c) => c.execs).length, beforeCount);
+});
+
+test('P1-3：命令已向远端下发后超时或断开时明确返回结果未知警告', async (t) => {
+  const store = createMemorySecretStore();
+  const dir = mkdtempSync(join(tmpdir(), 'jms-p13-post-'));
+  const cfgPath = join(dir, 'config.json');
+  writeFileSync(cfgPath, JSON.stringify(RAW));
+
+  const { pool, config, clients } = makePool({ exec: (cmd) => (cmd.includes('non-idempotent-op') ? 'hang' : undefined) }, { secretStore: store });
+  const b = await startBroker({ dir, cfgPath, service: new JmsService(config, pool), log: () => {}, exit: () => {} });
+  t.after(async () => { await b.stop('测试结束', { clearPersisted: false }); rmSync(dir, { recursive: true, force: true }); });
+
+  await request('exec', { asset: 'web-1', command: 'echo warmup' }, { dir });
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'non-idempotent-op', timeout_sec: 10 }, { dir, timeoutMs: 70 }),
+    (e) => (e.code === 'ETIMEDOUT' || e.code === 'timeout')
+      && e.dispatched === true
+      && e.uncertain === true
+      && /命令可能已发出，执行结果未知，请勿盲目重试非幂等操作/.test(e.message),
+  );
+  await sleep(30);
+  assert.ok(clients.at(-1).execs.some((c) => c.includes('non-idempotent-op')));
+  assert.equal(clients.at(-1).ended, true);
+
+  // 模拟已下发事件后服务端连接立即断开（EBROKERCLOSED）：同样明确提示结果未知
+  const disconnDir = mkdtempSync(join(tmpdir(), 'jms-p13-disc-'));
+  writeFileSync(tokenPath(disconnDir), 'tok');
+  const rawSrv = createServer((sock) => {
+    sock.on('data', () => {
+      sock.write(JSON.stringify({ event: 'dispatched' }) + '\n', () => sock.destroy());
+    });
+  });
+  rawSrv.listen(endpoint(disconnDir));
+  await once(rawSrv, 'listening');
+  t.after(async () => {
+    if (rawSrv.listening) await new Promise((r) => rawSrv.close(r));
+    rmSync(disconnDir, { recursive: true, force: true });
+  });
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'non-idempotent-op' }, { dir: disconnDir, timeoutMs: 500 }),
+    (e) => e.code === 'EBROKERCLOSED'
+      && e.dispatched === true
+      && e.uncertain === true
+      && /命令可能已发出，执行结果未知，请勿盲目重试非幂等操作/.test(e.message),
+  );
+});
+
+test('P2-2：broker 错误码白名单透传安全错误码，非白名单内部错误折叠为 EBROKER 且不泄露堆栈', async (t) => {
+  const store = createMemorySecretStore();
+  const dir = mkdtempSync(join(tmpdir(), 'jms-p22-codes-'));
+  const cfgPath = join(dir, 'config.json');
+  writeFileSync(cfgPath, JSON.stringify(RAW));
+
+  const { pool, config } = makePool({}, { secretStore: store });
+  const svc = new JmsService(config, pool);
+  const b = await startBroker({ dir, cfgPath, service: svc, log: () => {}, exit: () => {} });
+  t.after(async () => { await b.stop('测试结束', { clearPersisted: false }); rmSync(dir, { recursive: true, force: true }); });
+
+  // 1. no_saved_password 透传
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'id' }, { dir, options: { otpMode: 'challenge' } }),
+    (e) => e.code === 'no_saved_password',
+  );
+
+  // 2. unauthorized 透传
+  await store.set({ baseUrl: 'https://koko.test', user: 'alice', kind: 'password' }, 'pw-saved');
+  const origRun = pool.run.bind(pool);
+  pool.run = async () => { throw Object.assign(new Error('JumpServer 登录态已失效（401）'), { code: 'unauthorized' }); };
+  await store.set({ baseUrl: 'https://koko.test', user: 'alice', kind: 'session' }, JSON.stringify({
+    token: 't1', user: 'alice', baseUrl: 'https://koko.test', readyAt: Date.now(), expiresAt: Date.now() + 60_000,
+  }));
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'id' }, { dir, options: { otpMode: 'challenge' } }),
+    (e) => e.code === 'unauthorized',
+  );
+
+  // 3. timeout / aborted 透传（经 service -> broker -> ipc 完整链路）
+  pool.run = async () => { throw Object.assign(new Error('请求已超过截止时间，未向远端下发命令'), { code: 'timeout', dispatched: false }); };
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'id' }, { dir, options: { otpMode: 'challenge' } }),
+    (e) => e.code === 'timeout' && e.dispatched === false,
+  );
+  pool.run = async () => { throw Object.assign(new Error('客户端 IPC 连接已断开'), { code: 'aborted', dispatched: false }); };
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'id' }, { dir, options: { otpMode: 'challenge' } }),
+    (e) => e.code === 'aborted' && e.dispatched === false,
+  );
+
+  // 4. 未知内部错误码折叠为 EBROKER，且不返回堆栈
+  pool.run = origRun;
+  const origExec = svc.exec.bind(svc);
+  svc.exec = async () => {
+    const err = Object.assign(new Error('内部异常'), { code: 'EINTERNAL_SECRET' });
+    err.stack = 'Error: 内部异常\n    at secretInternalFrame (/secret/path.js:99:1)';
+    throw err;
+  };
+  await assert.rejects(
+    request('exec', { asset: 'web-1', command: 'id' }, { dir }),
+    (e) => e.code === 'EBROKER' && !String(e.message).includes('secretInternalFrame'),
+  );
+  svc.exec = origExec;
 });

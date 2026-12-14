@@ -358,3 +358,17 @@ test('P0 防穿透：otpMode=challenge + otpChannel=auto 遇无密、防重放�
   assert.equal(direct.passwords(), 0);
   assert.equal(direct.prompts(), 0);
 });
+
+test('P2-4：jms_exec 工具描述准确区分 challenge 与 prompt 行为，禁止在 challenge 下暗示静默弹窗', () => {
+  const srv = buildServer({
+    list: async () => ({}),
+    exec: async () => ({}),
+    verifyOtp: async () => ({}),
+    cancelOtp: async () => ({}),
+    logout: async () => ({}),
+  });
+  const desc = srv._registeredTools.jms_exec.description;
+  assert.match(desc, /challenge 模式.*绝不静默弹窗/);
+  assert.match(desc, /auth save \/ auth login/);
+  assert.match(desc, /仅当配置为纯桌面弹窗（otpChannel="prompt" 或 auth\.mode="interactive"）时才在电脑桌面弹窗输入/);
+});

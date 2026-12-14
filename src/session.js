@@ -35,6 +35,69 @@ export function tokenUsername(tokenId) {
   return `JMS-${tokenId}`;
 }
 
+const MAX_TIMEOUT_DELAY_MS = 0x7fffffff;
+
+function clampDelay(ms) {
+  return Math.min(MAX_TIMEOUT_DELAY_MS, Math.max(0, ms));
+}
+
+function deriveSessionId(parsed, raw) {
+  if (typeof parsed?.sessionId === 'string' && parsed.sessionId) return parsed.sessionId;
+  return `legacy:${sha256Fingerprint(Buffer.from(String(raw ?? ''), 'utf8'))}`;
+}
+
+function assertNotCancelled(signal) {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  throw Object.assign(new Error(typeof reason === 'string' ? reason : '登录已取消，未保存登录态'), { code: 'aborted' });
+}
+
+function assertPreDispatch({ signal, deadlineAt, now = Date.now } = {}) {
+  if (deadlineAt !== undefined && now() >= deadlineAt) {
+    throw Object.assign(new Error('请求已超过截止时间，未向远端下发命令'), { code: 'timeout', dispatched: false });
+  }
+  if (signal?.aborted) {
+    const reason = signal.reason;
+    const msg = reason instanceof Error ? reason.message : (typeof reason === 'string' ? reason : '客户端已断开或取消请求，未向远端下发命令');
+    throw Object.assign(new Error(msg), { code: 'aborted', dispatched: false });
+  }
+}
+
+function racePreDispatch(promise, { signal, deadlineAt, now = Date.now } = {}) {
+  const p = Promise.resolve(promise);
+  try {
+    assertPreDispatch({ signal, deadlineAt, now });
+  } catch (e) {
+    p.catch(() => {});
+    return Promise.reject(e);
+  }
+  if (!signal && deadlineAt === undefined) return p;
+  p.catch(() => {});
+  let timer = null;
+  let onAbort = null;
+  const abortPromise = new Promise((_, reject) => {
+    if (signal) {
+      onAbort = () => {
+        const reason = signal.reason;
+        const msg = reason instanceof Error ? reason.message : (typeof reason === 'string' ? reason : '客户端已断开或取消请求，未向远端下发命令');
+        reject(Object.assign(new Error(msg), { code: 'aborted', dispatched: false }));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (deadlineAt !== undefined) {
+      timer = setTimeout(() => {
+        reject(Object.assign(new Error('请求已超过截止时间，未向远端下发命令'), { code: 'timeout', dispatched: false }));
+      }, clampDelay(deadlineAt - now()));
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+  });
+  return Promise.race([p, abortPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+    if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+  });
+}
+
 const minutes = (sec) => `${Math.round(sec / 6) / 10} 分钟`.replace('.0 ', ' ');
 
 /**
@@ -108,24 +171,90 @@ export function failureMessage(e) {
  * 在已建立的 SSH 连接上执行一条非交互命令。超时只关闭这条通道。
  * @returns {Promise<{exitCode: number|null, signal: string|null, stdout: string, stderr: string, timedOut: boolean, truncated: boolean}>}
  */
-export function execOnce(client, command, timeoutMs, killGraceMs = KILL_GRACE_MS) {
+export function execOnce(client, command, timeoutMs, killGraceMs = KILL_GRACE_MS, execOpts = {}) {
+  const { signal, deadlineAt, now = Date.now, onDispatched } = execOpts;
+  try {
+    assertPreDispatch({ signal, deadlineAt, now });
+  } catch (e) {
+    return Promise.reject(e);
+  }
   return new Promise((resolve, reject) => {
-    // KoKo 已连接但迟迟不确认通道时，不能一直等
     let abandoned = false;
-    const openTimer = setTimeout(() => {
+    let done = false;
+    let openTimer = null;
+    let timer = null;
+    let graceTimer = null;
+    let deadlineTimer = null;
+    let activeStream = null;
+    let onAbort = null;
+
+    const cleanupMonitors = () => {
+      if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
+      if (onAbort && signal) { signal.removeEventListener('abort', onAbort); onAbort = null; }
+    };
+
+    const failPostDispatch = (isDeadline) => {
+      if (done) return;
       abandoned = true;
-      reject(new Error(`打开执行通道超时（${Math.round(Math.min(timeoutMs, OPEN_CHANNEL_TIMEOUT_MS) / 1000)}s 内 KoKo 未确认）`));
+      done = true;
+      if (openTimer) clearTimeout(openTimer);
+      if (timer) clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      cleanupMonitors();
+      try { activeStream?.signal?.('KILL'); } catch { /* KoKo 可能不支持 */ }
+      try { activeStream?.close?.(); } catch { /* 已关闭 */ }
+      try { activeStream?.destroy?.(); } catch { /* 忽略 */ }
+      try { client?.end?.(); } catch { /* 已关闭 */ }
+      reject(Object.assign(
+        new Error('等待远端命令结果超时或连接已断开：命令可能已发出，执行结果未知，请勿盲目重试非幂等操作'),
+        { code: isDeadline ? 'timeout' : 'aborted', dispatched: true, uncertain: true },
+      ));
+    };
+
+    if (signal) {
+      onAbort = () => failPostDispatch(false);
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (deadlineAt !== undefined) {
+      deadlineTimer = setTimeout(() => failPostDispatch(true), clampDelay(deadlineAt - now()));
+      if (typeof deadlineTimer.unref === 'function') deadlineTimer.unref();
+    }
+
+    // KoKo 已连接但迟迟不确认通道时，不能一直等
+    openTimer = setTimeout(() => {
+      if (done) return;
+      abandoned = true;
+      done = true;
+      cleanupMonitors();
+      reject(Object.assign(
+        new Error(`打开执行通道超时（${Math.round(Math.min(timeoutMs, OPEN_CHANNEL_TIMEOUT_MS) / 1000)}s 内 KoKo 未确认）`),
+        { code: 'timeout', dispatched: true, uncertain: true },
+      ));
     }, Math.min(timeoutMs, OPEN_CHANNEL_TIMEOUT_MS));
+
+    try {
+      onDispatched?.();
+    } catch { /* ignore listener errors */ }
+
     client.exec(command, (err, stream) => {
       clearTimeout(openTimer);
-      if (abandoned) { try { stream?.close(); } catch { /* 已关闭 */ } return; }
-      if (err) { reject(new Error(`打开执行通道失败: ${err.message}`)); return; }
+      if (abandoned || done) {
+        cleanupMonitors();
+        try { stream?.signal?.('KILL'); } catch { /* 忽略 */ }
+        try { stream?.close?.(); } catch { /* 已关闭 */ }
+        return;
+      }
+      if (err) {
+        done = true;
+        cleanupMonitors();
+        reject(new Error(`打开执行通道失败: ${err.message}`));
+        return;
+      }
+      activeStream = stream;
       // 按字节收集，结束时一次性解码，避免多字节字符被分块截断成乱码
       const out = { stdout: [], stderr: [], bytes: 0 };
       let truncated = false;
       let timedOut = false;
-      let done = false;
-      let graceTimer = null;
       const collect = (which) => (chunk) => {
         const room = OUTPUT_LIMIT - out.bytes;
         if (room <= 0) { truncated = true; return; }
@@ -134,21 +263,22 @@ export function execOnce(client, command, timeoutMs, killGraceMs = KILL_GRACE_MS
         out[which].push(part);
         out.bytes += part.length;
       };
-      const finish = (code, signal) => {
+      const finish = (code, signalName) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
         clearTimeout(graceTimer);
+        cleanupMonitors();
         resolve({
           exitCode: code ?? null,
-          signal: signal ?? null,
+          signal: signalName ?? null,
           stdout: Buffer.concat(out.stdout).toString('utf8'),
           stderr: Buffer.concat(out.stderr).toString('utf8'),
           timedOut,
           truncated,
         });
       };
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         timedOut = true;
         try { stream.signal?.('KILL'); } catch { /* KoKo 可能不支持 */ }
         try { stream.close(); } catch { /* 已关闭 */ }
@@ -160,7 +290,7 @@ export function execOnce(client, command, timeoutMs, killGraceMs = KILL_GRACE_MS
       }, timeoutMs);
       stream.on('data', collect('stdout'));
       stream.stderr.on('data', collect('stderr'));
-      stream.on('close', (code, signal) => finish(code, signal));
+      stream.on('close', (code, signalName) => finish(code, signalName));
     });
   });
 }
@@ -170,6 +300,8 @@ export class SessionPool {
   #restorePromise = null;
   #storeQueue = Promise.resolve();
   #pendingChallenge = null;
+  #activeLogouts = 0;
+  #revokeEpoch = 0;
 
   /**
    * @param {ReturnType<import('./config.js').normalizeConfig>} config
@@ -253,34 +385,142 @@ export class SessionPool {
     for (const id of [...this.challenges.keys()]) this.#dropChallenge(id, reason);
   }
 
-  async #finalizeLogin(res, epoch) {
+  async #acquireSessionFence(epoch) {
+    if (!this.#usePersistSession()) return null;
+    try {
+      return await this.#withStore(async () => {
+        this.#assertEpoch(epoch);
+        const fenceKey = this.#secretKey('session-fence');
+        let fence = await this.secretStore.get(fenceKey);
+        this.#assertEpoch(epoch);
+        if (!fence) {
+          const candidate = randomUUID();
+          const claimed = await this.secretStore.claim(fenceKey, candidate);
+          fence = claimed ? candidate : await this.secretStore.get(fenceKey);
+          this.#assertEpoch(epoch);
+        }
+        return fence || null;
+      });
+    } catch (err) {
+      if (epoch !== this.logoutEpoch) throw err;
+      this.log(`初始化登录态围栏失败: ${err.message}`);
+      return null;
+    }
+  }
+
+  async #deletePersistedSessionIfRawMatchesUnlocked(expectedRaw) {
+    const sessKey = this.#secretKey('session');
+    const cur = await this.secretStore.get(sessKey).catch(() => null);
+    if (cur === expectedRaw) {
+      await this.secretStore.del(sessKey).catch(() => false);
+    }
+  }
+
+  async #deletePersistedSessionIfIdMatchesUnlocked(expectedSessionId) {
+    const sessKey = this.#secretKey('session');
+    const cur = await this.secretStore.get(sessKey).catch(() => null);
+    if (!cur) return false;
+    let parsed;
+    try {
+      parsed = JSON.parse(cur);
+    } catch {
+      return false;
+    }
+    if (deriveSessionId(parsed, cur) !== expectedSessionId) return false;
+    return this.secretStore.del(sessKey);
+  }
+
+  async #clearPersistedSessionIfMatches(login) {
+    if (!this.#usePersistSession() || !login?.sessionId) return false;
+    return this.#withStore(() => this.#deletePersistedSessionIfIdMatchesUnlocked(login.sessionId));
+  }
+
+  async #clearPersistedSessionUnlocked() {
+    const [sessionRes, fenceRes] = await Promise.allSettled([
+      this.secretStore.del(this.#secretKey('session')),
+      this.secretStore.del(this.#secretKey('session-fence')),
+    ]);
+    if (sessionRes.status === 'rejected') throw sessionRes.reason;
+    if (fenceRes.status === 'rejected') throw fenceRes.reason;
+    return sessionRes.value;
+  }
+
+  async #finalizeLogin(res, epoch, { fenceId = null, signal = null } = {}) {
     const { user, ttlMs } = this.config;
     this.#assertEpoch(epoch);
+    assertNotCancelled(signal);
     const readyAt = this.now();
     const expiresAt = Math.min(readyAt + ttlMs, res.expiresAt ?? Infinity);
+    const sessionId = randomUUID();
     let persisted = false;
-    if (this.#usePersistSession()) {
-      const payload = JSON.stringify({ token: res.token, user, baseUrl: this.config.jumpserver.baseUrl, readyAt, expiresAt });
+    if (this.#usePersistSession() && fenceId) {
+      const sessKey = this.#secretKey('session');
+      const fenceKey = this.#secretKey('session-fence');
+      const payload = JSON.stringify({
+        sessionId,
+        fenceId,
+        token: res.token,
+        user,
+        baseUrl: this.config.jumpserver.baseUrl,
+        readyAt,
+        expiresAt,
+      });
       try {
-        await this.#withStore(() => this.secretStore.set(this.#secretKey('session'), payload));
-        persisted = true;
+        await this.#withStore(async () => {
+          this.#assertEpoch(epoch);
+          assertNotCancelled(signal);
+          if (fenceId) {
+            const curFence = await this.secretStore.get(fenceKey);
+            if (curFence !== fenceId) {
+              throw Object.assign(new Error('登录期间已执行注销，本次登录已作废'), { code: 'revoked' });
+            }
+          }
+          const prevRaw = signal ? await this.secretStore.get(sessKey).catch(() => null) : null;
+          assertNotCancelled(signal);
+          await this.secretStore.set(sessKey, payload);
+          if (signal?.aborted) {
+            if (prevRaw != null) await this.secretStore.set(sessKey, prevRaw).catch(() => {});
+            else await this.#deletePersistedSessionIfIdMatchesUnlocked(sessionId).catch(() => {});
+            assertNotCancelled(signal);
+          }
+          if (fenceId) {
+            const postFence = await this.secretStore.get(fenceKey);
+            if (postFence !== fenceId) {
+              await this.#deletePersistedSessionIfIdMatchesUnlocked(sessionId).catch(() => {});
+              throw Object.assign(new Error('登录期间已执行注销，本次登录已作废'), { code: 'revoked' });
+            }
+          }
+          persisted = true;
+        });
       } catch (err) {
+        if (err?.code === 'revoked') {
+          this.close(LOGIN_KEY, '登录态已被外部注销', { clearPersisted: false });
+          throw err;
+        }
+        if (err?.code === 'aborted' || signal?.aborted || epoch !== this.logoutEpoch) {
+          throw err;
+        }
         this.log(`保存登录态到系统凭据库失败: ${err.message}`);
       }
     }
     this.#assertEpoch(epoch);
-    const entry = this.#installSession({ token: res.token, user, readyAt, expiresAt }, persisted);
+    assertNotCancelled(signal);
+    const entry = this.#installSession({ sessionId, fenceId, token: res.token, user, readyAt, expiresAt }, persisted);
     this.log(`已登录 ${user}，有效期至 ${new Date(expiresAt).toISOString()}`);
     const until = new Date(expiresAt).toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     Promise.resolve(this.notify({ title: 'JumpServer 已登录', message: `${user} 登录成功，有效期至 ${until}。期间 AI 连接各服务器不再需要输入。` })).catch(() => {});
     return entry;
   }
 
-  #installSession({ token, user, readyAt, expiresAt }, persisted) {
+  #installSession({ sessionId = randomUUID(), fenceId = null, token, user, readyAt, expiresAt }, persisted) {
     const prev = this.sessions.get(LOGIN_KEY);
     if (prev?.timer) clearTimeout(prev.timer);
-    const entry = { token, user, readyAt, expiresAt, persisted, timer: null };
-    entry.timer = setTimeout(() => this.close(LOGIN_KEY, '到达有效期'), Math.max(0, expiresAt - this.now()));
+    const entry = { sessionId, fenceId, token, user, readyAt, expiresAt, persisted, timer: null };
+    entry.timer = setTimeout(() => {
+      if (this.sessions.get(LOGIN_KEY) === entry) {
+        this.close(LOGIN_KEY, '到达有效期', { clearPersisted: false });
+      }
+    }, clampDelay(expiresAt - this.now()));
     if (typeof entry.timer.unref === 'function') entry.timer.unref();
     this.sessions.set(LOGIN_KEY, entry);
     return entry;
@@ -292,7 +532,7 @@ export class SessionPool {
       const epoch = this.logoutEpoch;
       this.#initPromise = (async () => {
         await this.syncAuthStatus();
-        if (this.#usePersistSession() && epoch === this.logoutEpoch) {
+        if (this.#usePersistSession() && this.#activeLogouts === 0 && epoch === this.logoutEpoch) {
           await this.restoreSession();
         }
       })().catch((error) => {
@@ -303,11 +543,12 @@ export class SessionPool {
     return this.#initPromise;
   }
 
-  /** 从系统凭据库恢复未过期登录态（按 baseUrl 与 user 严格匹配）。并发调用共用同一次读取。 */
+  /** 从系统凭据库恢复未过期登录态（按 baseUrl 与 user 严格匹配）。并发调用共用同一次读取，并与注销串行化。 */
   async restoreSession() {
-    if (!this.#usePersistSession() || this.hasValidSession()) return false;
+    if (!this.#usePersistSession() || this.#activeLogouts > 0 || this.hasValidSession()) return false;
     if (!this.#restorePromise) {
-      const p = this.#restoreSessionOnce().finally(() => {
+      const epoch = this.logoutEpoch;
+      const p = this.#restoreSessionOnce(epoch).finally(() => {
         if (this.#restorePromise === p) this.#restorePromise = null;
       });
       this.#restorePromise = p;
@@ -315,42 +556,65 @@ export class SessionPool {
     return this.#restorePromise;
   }
 
-  async #restoreSessionOnce() {
-    if (!this.#usePersistSession() || this.hasValidSession()) return false;
-    const epoch = this.logoutEpoch;
+  async #restoreSessionOnce(epoch) {
+    const revokeEpoch = this.#revokeEpoch;
+    if (!this.#usePersistSession() || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch || this.hasValidSession()) return false;
+    // 先等待在途存储写入/注销完成，避免读出待删除的旧态
+    await this.#withStore(() => {});
+    if (!this.#usePersistSession() || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch || this.hasValidSession()) return false;
     const raw = await this.secretStore.get(this.#secretKey('session')).catch(() => null);
-    if (!raw || epoch !== this.logoutEpoch) return false;
-    if (this.hasValidSession()) return true;
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      await this.clearPersistedSession();
-      return false;
-    }
-    if (
-      !parsed
-      || typeof parsed.token !== 'string'
-      || !parsed.token
-      || parsed.user !== this.config.user
-      || parsed.baseUrl !== this.config.jumpserver.baseUrl
-      || !Number.isFinite(parsed.expiresAt)
-    ) {
-      await this.clearPersistedSession();
-      return false;
-    }
-    const now = this.now();
-    const readyAt = Number.isFinite(parsed.readyAt) ? parsed.readyAt : now;
-    const expiresAt = Math.min(parsed.expiresAt, readyAt + this.config.ttlMs);
-    if (now >= expiresAt) {
-      await this.clearPersistedSession();
-      return false;
-    }
-    if (epoch !== this.logoutEpoch) return false;
-    this.#installSession({ token: parsed.token, user: parsed.user, readyAt, expiresAt }, true);
-    this.#clearAllChallenges('已恢复登录态');
-    this.log(`已从系统凭据库恢复登录态 ${parsed.user}，有效期至 ${new Date(expiresAt).toISOString()}`);
-    return true;
+    if (!raw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+    return this.#withStore(async () => {
+      if (!this.#usePersistSession() || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+      if (this.hasValidSession()) return true;
+      const latestRaw = await this.secretStore.get(this.#secretKey('session')).catch(() => null);
+      if (!latestRaw || latestRaw !== raw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        await this.#deletePersistedSessionIfRawMatchesUnlocked(raw);
+        return false;
+      }
+      if (
+        !parsed
+        || typeof parsed.token !== 'string'
+        || !parsed.token
+        || parsed.user !== this.config.user
+        || parsed.baseUrl !== this.config.jumpserver.baseUrl
+        || !Number.isFinite(parsed.expiresAt)
+      ) {
+        await this.#deletePersistedSessionIfRawMatchesUnlocked(raw);
+        return false;
+      }
+      if (typeof parsed.fenceId === 'string' && parsed.fenceId) {
+        const currentFence = await this.secretStore.get(this.#secretKey('session-fence')).catch(() => null);
+        if (this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+        if (currentFence !== parsed.fenceId) {
+          await this.#deletePersistedSessionIfRawMatchesUnlocked(raw);
+          return false;
+        }
+      }
+      const now = this.now();
+      const readyAt = Number.isFinite(parsed.readyAt) ? parsed.readyAt : now;
+      const expiresAt = Math.min(parsed.expiresAt, readyAt + this.config.ttlMs);
+      if (now >= expiresAt) {
+        if (now >= parsed.expiresAt) await this.#deletePersistedSessionIfRawMatchesUnlocked(raw);
+        return false;
+      }
+      if (this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+      this.#installSession({
+        sessionId: deriveSessionId(parsed, raw),
+        fenceId: typeof parsed.fenceId === 'string' ? parsed.fenceId : null,
+        token: parsed.token,
+        user: parsed.user,
+        readyAt,
+        expiresAt,
+      }, true);
+      this.#clearAllChallenges('已恢复登录态');
+      this.log(`已从系统凭据库恢复登录态 ${parsed.user}，有效期至 ${new Date(expiresAt).toISOString()}`);
+      return true;
+    });
   }
 
   /** 取有效登录态；没有或已过期则弹窗登录（已存密码时仅弹 OTP，否则密码 + OTP）。并发调用共用同一次登录。 */
@@ -384,6 +648,7 @@ export class SessionPool {
     const { user, ttlMs, pinentryPath } = this.config;
     const useSaved = this.#useSavedPassword();
     const epoch = this.logoutEpoch;
+    const fenceId = await this.#acquireSessionFence(epoch);
     const assertNotLoggedOut = () => this.#assertEpoch(epoch);
     const title = `JumpServer 登录 - ${user}`;
     // 弹窗显示实际接收密码和动态码的 API 地址
@@ -481,7 +746,7 @@ export class SessionPool {
       }
     }
 
-    return this.#finalizeLogin(res, epoch);
+    return this.#finalizeLogin(res, epoch, { fenceId });
   }
 
   #publicChallenge(ch) {
@@ -503,7 +768,10 @@ export class SessionPool {
    */
   async beginOtpChallenge(context = null, { force = false } = {}) {
     const epoch = this.logoutEpoch;
-    if (this.secretStore?.available) await this.init();
+    if (this.secretStore?.available) {
+      if (force) await this.syncAuthStatus();
+      else await this.init();
+    }
     this.#assertEpoch(epoch);
     if (!force && !this.hasValidSession()) {
       await this.restoreSession();
@@ -535,6 +803,7 @@ export class SessionPool {
   async #createOtpChallenge(context, epoch) {
     const { user } = this.config;
     const host = new URL(this.config.jumpserver.baseUrl).host;
+    const fenceId = await this.#acquireSessionFence(epoch);
     let started = null;
     try {
       started = await this.#withSavedPassword(async (password) => {
@@ -572,6 +841,7 @@ export class SessionPool {
       challengeUrl: started.challengeUrl,
       password: started.password,
       epoch,
+      fenceId,
       attempts: 0,
       expiresAt,
       busy: false,
@@ -585,11 +855,12 @@ export class SessionPool {
   }
 
   /** 提交 6-8 位一次性动态码完成两阶段登录；普通账号与特权账号共享同一登录态。 */
-  async completeOtpChallenge({ challengeId, code }) {
+  async completeOtpChallenge({ challengeId, code, signal } = {}) {
     const cleanCode = String(code ?? '').trim();
     if (!OTP_CODE_RE.test(cleanCode)) {
       throw new Error('动态码格式无效，请输入 6-8 位数字');
     }
+    assertNotCancelled(signal);
     const ch = this.challenges.get(challengeId);
     if (!ch || ch.epoch !== this.logoutEpoch || this.now() >= ch.expiresAt) {
       if (ch) this.#dropChallenge(challengeId, '已过期或已注销');
@@ -618,9 +889,13 @@ export class SessionPool {
       this.#dropChallenge(challengeId, '验证失败');
       throw e;
     }
-    const epoch = ch.epoch;
+    const { epoch, fenceId } = ch;
+    if (signal?.aborted) {
+      this.#dropChallenge(challengeId, '已取消');
+      assertNotCancelled(signal);
+    }
     this.#dropChallenge(challengeId, '验证通过');
-    const entry = await this.#finalizeLogin(res, epoch);
+    const entry = await this.#finalizeLogin(res, epoch, { fenceId, signal });
     return {
       authenticated: true,
       user: entry.user,
@@ -709,25 +984,58 @@ export class SessionPool {
   }
 
   /** 用令牌连 KoKo。KoKo 若仍要求 MFA 说明令牌方案没生效，不回答，直接报错。 */
-  #openKoko(conn) {
+  #openKoko(conn, { signal, deadlineAt } = {}) {
+    try {
+      assertPreDispatch({ signal, deadlineAt });
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const { koko } = this.config;
     const client = this.clientFactory();
     return new Promise((resolve, reject) => {
       let settled = false;
       let hostKeyOk = false;
+      let deadlineTimer = null;
+      let onAbort = null;
+      const cleanup = () => {
+        if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
+        if (onAbort && signal) { signal.removeEventListener('abort', onAbort); onAbort = null; }
+      };
       const fail = (err) => {
         if (settled) return;
         settled = true;
+        cleanup();
         try { client.end(); } catch { /* 已关闭 */ }
         reject(err);
       };
+      if (signal) {
+        onAbort = () => {
+          const reason = signal.reason;
+          const msg = reason instanceof Error ? reason.message : (typeof reason === 'string' ? reason : '客户端已断开或取消请求，未向远端下发命令');
+          fail(Object.assign(new Error(msg), { code: 'aborted', dispatched: false }));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (deadlineAt !== undefined) {
+        deadlineTimer = setTimeout(() => {
+          fail(Object.assign(new Error('请求已超过截止时间，未向远端下发命令'), { code: 'timeout', dispatched: false }));
+        }, clampDelay(deadlineAt - Date.now()));
+        if (typeof deadlineTimer.unref === 'function') deadlineTimer.unref();
+      }
       client.on('keyboard-interactive', (_n, _i, _l, prompts, finish) => {
         finish((prompts ?? []).map(() => ''));
         fail(new Error('KoKo 仍要求 MFA 验证，连接令牌没有生效；请检查 JumpServer 对该资产或账号的 MFA 规则'));
       });
       client.on('ready', () => {
         if (settled) return;
+        try {
+          assertPreDispatch({ signal, deadlineAt });
+        } catch (e) {
+          fail(e);
+          return;
+        }
         settled = true;
+        cleanup();
         resolve(client);
       });
       client.on('error', (err) => {
@@ -758,18 +1066,22 @@ export class SessionPool {
    * 登录态失效（401）时重新登录一次；账号别名过期时刷新一次资产信息。
    * @returns {Promise<Awaited<ReturnType<typeof execOnce>> & {sessionExpiresAt: number}>}
    */
-  async run(asset, account, command, timeoutMs, { otpMode = 'prompt' } = {}) {
+  async run(asset, account, command, timeoutMs, { otpMode = 'prompt', signal, deadlineAt, onDispatched } = {}) {
     const epoch = this.logoutEpoch;
+    const preOpts = { signal, deadlineAt };
     let relogged = false;
     let refreshed = false;
     for (;;) {
+      assertPreDispatch(preOpts);
       let login;
       if (otpMode === 'challenge') {
-        if (this.secretStore?.available) await this.init();
+        if (this.secretStore?.available) await racePreDispatch(this.init(), preOpts);
         this.#assertEpoch(epoch);
+        assertPreDispatch(preOpts);
         if (!this.hasValidSession()) {
-          await this.restoreSession();
+          await racePreDispatch(this.restoreSession(), preOpts);
           this.#assertEpoch(epoch);
+          assertPreDispatch(preOpts);
         }
         login = this.sessions.get(LOGIN_KEY);
         if (!login || this.now() >= login.expiresAt) {
@@ -780,20 +1092,30 @@ export class SessionPool {
           );
         }
       } else {
-        login = await this.ensureLogin({ asset: asset.name, account, privileged: asset.privilegedAccounts.includes(account) });
+        login = await racePreDispatch(
+          this.ensureLogin({ asset: asset.name, account, privileged: asset.privilegedAccounts.includes(account) }),
+          preOpts,
+        );
+        this.#assertEpoch(epoch);
+        assertPreDispatch(preOpts);
       }
       let client;
       try {
-        const { assetId, alias } = await this.#resolve(login, asset, account);
-        const conn = await this.api.connectionToken(login.token, assetId, alias);
-        client = await this.#openKoko(conn);
+        const { assetId, alias } = await racePreDispatch(this.#resolve(login, asset, account), preOpts);
+        assertPreDispatch(preOpts);
+        const conn = await racePreDispatch(this.api.connectionToken(login.token, assetId, alias), preOpts);
+        assertPreDispatch(preOpts);
+        client = await this.#openKoko(conn, preOpts);
       } catch (e) {
         if (e.code === 'unauthorized') {
           if (this.sessions.get(LOGIN_KEY) === login) {
             this.close(LOGIN_KEY, '登录态已失效', { clearPersisted: false });
-            if (this.#usePersistSession()) await this.clearPersistedSession();
+          }
+          if (epoch === this.logoutEpoch && this.#usePersistSession()) {
+            await this.#clearPersistedSessionIfMatches(login);
           }
           this.#assertEpoch(epoch);
+          assertPreDispatch(preOpts);
           if (otpMode === 'challenge') {
             throw Object.assign(
               new Error('JumpServer 登录态已失效（401），已清除旧登录态（challenge 模式禁止弹窗）。请重新执行命令发起 MFA 动态码验证，或在终端执行 node src/cli.js auth login'),
@@ -802,11 +1124,18 @@ export class SessionPool {
           }
           if (!relogged) { relogged = true; continue; }
         }
-        if (e.code === 'perm_account_invalid' && !refreshed) { refreshed = true; this.assetCache.delete(asset.name); this.generation++; continue; }
+        if (e.code === 'perm_account_invalid' && !refreshed) {
+          refreshed = true;
+          this.assetCache.delete(asset.name);
+          this.generation++;
+          assertPreDispatch(preOpts);
+          continue;
+        }
         throw e;
       }
       try {
-        const r = await execOnce(client, command, timeoutMs, this.killGraceMs);
+        assertPreDispatch(preOpts);
+        const r = await execOnce(client, command, timeoutMs, this.killGraceMs, { signal, deadlineAt, onDispatched });
         return { ...r, sessionExpiresAt: login.expiresAt };
       } finally {
         try { client.end(); } catch { /* 已关闭 */ }
@@ -831,6 +1160,7 @@ export class SessionPool {
 
   closeAll(reason, opts = {}) {
     this.logoutEpoch++; // 使进行中的登录作废；后续调用另起一次登录
+    this.#revokeEpoch++;
     this.#restorePromise = null;
     this.pending.delete(LOGIN_KEY);
     this.#clearAllChallenges(reason ?? '注销');
@@ -840,21 +1170,32 @@ export class SessionPool {
   /** 确保系统凭据库中的持久化登录态已被删除（供 logout / stop 等待完成，避免竞态）。 */
   async clearPersistedSession() {
     if (!this.secretStore?.available) return false;
-    return this.#withStore(() => this.secretStore.del(this.#secretKey('session')));
+    this.#revokeEpoch++;
+    this.#activeLogouts++;
+    try {
+      return await this.#withStore(() => this.#clearPersistedSessionUnlocked());
+    } finally {
+      this.#activeLogouts--;
+    }
   }
 
   /** 先使在途登录作废，再等待之前的凭据写入结束并清除持久化数据。 */
   async logout({ clearPassword = false } = {}) {
-    const closed = this.closeAll('手动注销', { clearPersisted: false });
-    if (!clearPassword) {
-      await this.clearPersistedSession();
-      return { closed };
+    this.#activeLogouts++;
+    try {
+      const closed = this.closeAll('手动注销', { clearPersisted: false });
+      if (!clearPassword) {
+        await this.clearPersistedSession();
+        return { closed };
+      }
+      const deleted = this.secretStore?.available
+        ? await this.#withStore(() => clearStoredCredentials(this.secretStore, this.#secretKey('password')))
+        : { deletedPassword: false, deletedSession: false };
+      this.hasSavedPasswordCached = false;
+      return { closed, ...deleted };
+    } finally {
+      this.#activeLogouts--;
     }
-    const deleted = this.secretStore?.available
-      ? await this.#withStore(() => clearStoredCredentials(this.secretStore, this.#secretKey('password')))
-      : { deletedPassword: false, deletedSession: false };
-    this.hasSavedPasswordCached = false;
-    return { closed, ...deleted };
   }
 
   /** 刷新是否已托管密码的标记（不读取密码内容），供 jms_list 实时展示 */

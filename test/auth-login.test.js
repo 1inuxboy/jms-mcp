@@ -330,3 +330,162 @@ test('auth login：网络/挑战步骤超时不会无限期卡住，网络报错
   assert.equal(await secretStore.has(ATTEMPT_KEY), false);
   assert.equal(await secretStore.has(PW_KEY), true);
 });
+
+test('P1-4：伪 TTY 与输出重定向下动态码零明文回显，支持退格与方向键过滤并恢复 raw mode', async () => {
+  const secretStore = createMemorySecretStore();
+  await secretStore.set(PW_KEY, 'pw-saved');
+
+  // 1. 伪 TTY 输入 + 重定向非 TTY 输出：退格、方向键转义、输入正确动态码
+  const input = new PassThrough();
+  input.isTTY = true;
+  const rawHistory = [];
+  let paused = false;
+  let resolveRaw1;
+  const rawEnabled1 = new Promise((r) => { resolveRaw1 = r; });
+  input.setRawMode = (flag) => {
+    rawHistory.push(Boolean(flag));
+    if (flag) resolveRaw1();
+  };
+  const origPause = input.pause.bind(input);
+  input.pause = () => { paused = true; return origPause(); };
+
+  let out = '';
+  let err = '';
+  const output = { isTTY: false, write(chunk) { out += String(chunk); return true; } };
+  const errOutput = { isTTY: false, write(chunk) { err += String(chunk); return true; } };
+
+  const { pool, config } = makePool({}, { secretStore });
+  const loginPromise = authLogin({
+    config,
+    secretStore,
+    pool,
+    probeBroker: async () => null,
+    input,
+    output,
+    errOutput,
+  });
+
+  // 等待进入 prompter.ask 启用 raw mode 后分块输入带退格和方向键的动态码
+  await rawEnabled1;
+  for (const ch of ['1', '2', '9', '\b', '\x1b[A', '3', '4', '5', '9', '\x7f', '6', '\r', '\n']) {
+    input.write(ch);
+  }
+  const res = await loginPromise;
+  assert.equal(res.status, 'authenticated');
+  assert.deepEqual(rawHistory, [true, false]);
+  assert.equal(rawHistory.at(-1), false);
+  assert.equal(paused, true);
+  assert.doesNotMatch(out + err, /123456|129|3459/);
+  pool.closeAll('清理', { clearPersisted: false });
+
+  // 2. 伪 TTY 下按 Ctrl+C 中止，也务必恢复 setRawMode(false) 且无明文回显
+  const input2 = new PassThrough();
+  input2.isTTY = true;
+  const raw2 = [];
+  let resolveRaw2;
+  const rawEnabled2 = new Promise((r) => { resolveRaw2 = r; });
+  input2.setRawMode = (flag) => {
+    raw2.push(Boolean(flag));
+    if (flag) resolveRaw2();
+  };
+  let out2 = '';
+  let err2 = '';
+  const { pool: pool2, config: cfg2 } = makePool({}, { secretStore });
+  const p2 = authLogin({
+    config: cfg2,
+    secretStore,
+    pool: pool2,
+    probeBroker: async () => null,
+    input: input2,
+    output: { isTTY: false, write(c) { out2 += String(c); return true; } },
+    errOutput: { isTTY: false, write(c) { err2 += String(c); return true; } },
+    force: true,
+  });
+  await rawEnabled2;
+  input2.write('123');
+  input2.write('\x03');
+  const r2 = await p2;
+  assert.equal(r2.status, 'cancelled');
+  assert.deepEqual(raw2, [true, false]);
+  assert.doesNotMatch(out2 + err2, /123/);
+  pool2.closeAll('清理', { clearPersisted: false });
+});
+
+test('P2-1：--force 提交或写盘期间按 Ctrl+C 中止，绝不覆盖或破坏原有持久化会话', async () => {
+  const secretStore = createMemorySecretStore();
+  await secretStore.set(PW_KEY, 'pw-saved');
+
+  let now = 3_000_000;
+  const origEnv = makePool({}, { secretStore, now: () => now });
+  await origEnv.pool.ensureLogin();
+  const originalRaw = await secretStore.get(SESS_KEY);
+  origEnv.pool.closeAll('清理', { clearPersisted: false });
+
+  // 1. 在 completeMfaLogin 请求发出后按 Ctrl+C（\x03）
+  let onMfaEntered;
+  const mfaEntered = new Promise((resolve) => { onMfaEntered = resolve; });
+  let releaseMfa;
+  const env1 = makePool({}, { secretStore, now: () => now + 10_000 });
+  const origComplete = env1.api.completeMfaLogin.bind(env1.api);
+  env1.api.completeMfaLogin = async (...args) => {
+    onMfaEntered();
+    await new Promise((r) => { releaseMfa = r; });
+    return origComplete(...args);
+  };
+  const io1 = makeIo(['123456'], { end: false });
+  io1.input.isTTY = true;
+  io1.input.setRawMode = () => {};
+  const p1 = authLogin({
+    config: env1.config,
+    secretStore,
+    pool: env1.pool,
+    probeBroker: async () => null,
+    input: io1.input,
+    output: io1.output,
+    errOutput: io1.errOutput,
+    force: true,
+    now: () => now + 10_000,
+  });
+  await mfaEntered;
+  io1.input.write('\x03');
+  releaseMfa();
+  const r1 = await p1;
+  assert.equal(r1.status, 'cancelled');
+  assert.equal(await secretStore.get(SESS_KEY), originalRaw);
+  env1.pool.closeAll('清理', { clearPersisted: false });
+
+  // 2. 在 secretStore.set 写盘途中触发 Ctrl+C（SIGINT），回滚并保留原持久化会话
+  let setStartedResolve;
+  const setStarted = new Promise((r) => { setStartedResolve = r; });
+  let releaseSet;
+  const origSet = secretStore.set.bind(secretStore);
+  secretStore.set = async (key, value) => {
+    if (key.kind === 'session') {
+      setStartedResolve();
+      await new Promise((r) => { releaseSet = r; });
+    }
+    return origSet(key, value);
+  };
+
+  const env2 = makePool({}, { secretStore, now: () => now + 20_000 });
+  const io2 = makeIo(['123456'], { end: false });
+  const p2 = authLogin({
+    config: env2.config,
+    secretStore,
+    pool: env2.pool,
+    probeBroker: async () => null,
+    input: io2.input,
+    output: io2.output,
+    errOutput: io2.errOutput,
+    force: true,
+    now: () => now + 20_000,
+  });
+  await setStarted;
+  process.emit('SIGINT');
+  secretStore.set = origSet;
+  releaseSet();
+  const r2 = await p2;
+  assert.equal(r2.status, 'cancelled');
+  assert.equal(await secretStore.get(SESS_KEY), originalRaw);
+  env2.pool.closeAll('清理', { clearPersisted: false });
+});

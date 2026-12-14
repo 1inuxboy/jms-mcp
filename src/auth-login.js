@@ -1,6 +1,6 @@
-// 纯命令行交互登录（auth login）：单进程闭环完成 challenge 发起、readline 录入 6 位 MFA 动态码并持久化登录态，
+// 纯命令行交互登录（auth login）：单进程闭环完成 challenge 发起、无回显录入 6 位 MFA 动态码并持久化登录态，
 // 绝不触发 GUI 弹窗（pinentry-w32 / osascript），并在已有未过期登录态时直接短路返回。
-import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { authIdentityOf } from './config.js';
 import { request } from './ipc.js';
 import { SessionPool } from './session.js';
@@ -33,15 +33,26 @@ function formatExpiry(expiresAt) {
   return `${local} (${iso})`;
 }
 
-function createPrompter(input, output) {
-  const rl = createInterface({
-    input,
-    output,
-    terminal: Boolean(input?.isTTY),
-  });
-  const queue = [];
-  let closed = false;
+function createPrompter(input, output, { onInterrupt } = {}) {
+  const canSetRaw = typeof input?.setRawMode === 'function';
+  const interactive = Boolean(input?.isTTY) || canSetRaw;
+  const decoder = new StringDecoder('utf8');
+  const lineQueue = [];
+  let lineBuf = [];
+  let lastWasCr = false;
+  let escapeState = 0; // 0: normal, 1: saw ESC, 2: inside CSI/SS3 sequence
+  let rawActive = false;
+  let interrupted = false;
+  let closed = Boolean(input?.readableEnded && !(input?.readableLength > 0));
   let pending = null;
+
+  const setRaw = (enable) => {
+    if (!canSetRaw || rawActive === enable) return;
+    try {
+      input.setRawMode(enable);
+      rawActive = enable;
+    } catch { /* ignore closed or non-tty failure */ }
+  };
 
   const flush = (val) => {
     if (pending) {
@@ -51,34 +62,133 @@ function createPrompter(input, output) {
       p.resolve(val);
       return;
     }
-    queue.push(val);
+    lineQueue.push(val);
   };
 
-  const onLine = (line) => flush(line);
-  const onSigint = () => { closed = true; flush(null); };
-  const onClose = () => { closed = true; flush(null); };
+  const processText = (str) => {
+    for (const ch of str) {
+      if (interrupted) return;
+      if (escapeState === 1) {
+        if (ch === '[' || ch === 'O') { escapeState = 2; continue; }
+        escapeState = 0;
+        continue;
+      }
+      if (escapeState === 2) {
+        if (ch >= '@' && ch <= '~') escapeState = 0;
+        continue;
+      }
+      if (lastWasCr) {
+        lastWasCr = false;
+        if (ch === '\n') continue;
+      }
+      if (ch === '\x1b') {
+        escapeState = 1;
+        continue;
+      }
+      if (ch === '\x03') {
+        interrupted = true;
+        closed = true;
+        lineBuf = [];
+        const hadPending = Boolean(pending);
+        setRaw(false);
+        if (interactive && hadPending) output.write('\n');
+        onInterrupt?.();
+        flush(null);
+        return;
+      }
+      if (ch === '\x04' && lineBuf.length === 0) {
+        closed = true;
+        const hadPending = Boolean(pending);
+        setRaw(false);
+        if (interactive && hadPending) output.write('\n');
+        flush(null);
+        return;
+      }
+      if (ch === '\r' || ch === '\n') {
+        if (ch === '\r') lastWasCr = true;
+        const completed = lineBuf.join('');
+        lineBuf = [];
+        if (pending) {
+          setRaw(false);
+          if (interactive) output.write('\n');
+        }
+        flush(completed);
+        continue;
+      }
+      if (ch === '\x7f' || ch === '\b') {
+        if (lineBuf.length > 0) lineBuf.pop();
+        continue;
+      }
+      if (ch >= ' ') {
+        lineBuf.push(ch);
+      }
+    }
+  };
 
-  rl.on('line', onLine);
-  rl.on('SIGINT', onSigint);
-  rl.on('close', onClose);
+  const onData = (chunk) => {
+    const str = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+    if (str) processText(str);
+  };
+
+  const onSigint = () => {
+    if (interrupted) return;
+    interrupted = true;
+    closed = true;
+    lineBuf = [];
+    const hadPending = Boolean(pending);
+    setRaw(false);
+    if (interactive && hadPending) output.write('\n');
+    onInterrupt?.();
+    flush(null);
+  };
+
+  const onEnd = () => {
+    const tail = decoder.end();
+    if (tail) processText(tail);
+    if (lineBuf.length > 0 && !interrupted) {
+      const completed = lineBuf.join('');
+      lineBuf = [];
+      flush(completed);
+    }
+    closed = true;
+    setRaw(false);
+    flush(null);
+  };
+
+  const onClose = () => {
+    closed = true;
+    setRaw(false);
+    flush(null);
+  };
+
+  input?.on?.('data', onData);
+  input?.on?.('SIGINT', onSigint);
+  input?.on?.('end', onEnd);
+  input?.on?.('close', onClose);
 
   return {
     ask(question, { signal } = {}) {
-      if (queue.length > 0) {
+      if (interrupted) return Promise.resolve(null);
+      if (lineQueue.length > 0) {
         output.write(question);
-        return Promise.resolve(queue.shift());
+        if (interactive) output.write('\n');
+        return Promise.resolve(lineQueue.shift());
       }
       if (closed) return Promise.resolve(null);
       if (signal?.aborted) {
         return Promise.reject(Object.assign(new Error('等待输入已中止'), { name: 'AbortError', code: 'ABORT_ERR' }));
       }
       output.write(question);
+      setRaw(true);
+      if (typeof input?.resume === 'function') input.resume();
       return new Promise((resolve, reject) => {
         const onAbort = () => {
           if (!pending) return;
           const p = pending;
           pending = null;
           p.cleanup();
+          setRaw(false);
+          if (interactive) output.write('\n');
           reject(Object.assign(new Error('等待输入已中止'), { name: 'AbortError', code: 'ABORT_ERR' }));
         };
         const cleanup = () => {
@@ -90,16 +200,17 @@ function createPrompter(input, output) {
     },
     close() {
       closed = true;
+      setRaw(false);
       if (pending) {
         const p = pending;
         pending = null;
         p.cleanup();
         p.resolve(null);
       }
-      rl.off('line', onLine);
-      rl.off('SIGINT', onSigint);
-      rl.off('close', onClose);
-      rl.close();
+      input?.off?.('data', onData);
+      input?.off?.('SIGINT', onSigint);
+      input?.off?.('end', onEnd);
+      input?.off?.('close', onClose);
       if (typeof input?.pause === 'function') input.pause();
     },
   };
@@ -134,9 +245,15 @@ function writeAlreadyAuthenticated(output, { user, host, sourceLabel, expiresAt,
 
 function missingPasswordError(user, host, blocked) {
   if (blocked) {
-    return new Error(`检测到 ${user}（${host}）的托管密码存在防重放锁定（password-attempt，可能因上次登录异常中断残留），已中止且未触发弹窗。请先执行：node src/cli.js auth save 重新保存密码以解除锁定。`);
+    return Object.assign(
+      new Error(`检测到 ${user}（${host}）的托管密码存在防重放锁定（password-attempt，可能因上次登录异常中断残留），已中止且未触发弹窗。请先执行：node src/cli.js auth save 重新保存密码以解除锁定。`),
+      { code: 'no_saved_password' },
+    );
   }
-  return new Error(`未找到 ${user}（${host}）的已保存登录密码（已中止，未触发弹窗）。请先执行：node src/cli.js auth save`);
+  return Object.assign(
+    new Error(`未找到 ${user}（${host}）的已保存登录密码（已中止，未触发弹窗）。请先执行：node src/cli.js auth save`),
+    { code: 'no_saved_password' },
+  );
 }
 
 /**
@@ -153,6 +270,7 @@ function missingPasswordError(user, host, blocked) {
  *   force?: boolean,
  *   stepTimeoutMs?: number,
  *   cancelTimeoutMs?: number,
+ *   signal?: AbortSignal,
  *   now?: () => number,
  * }} opts
  */
@@ -168,11 +286,24 @@ export async function authLogin({
   force = false,
   stepTimeoutMs = STEP_TIMEOUT_MS,
   cancelTimeoutMs = CANCEL_TIMEOUT_MS,
+  signal,
   now = Date.now,
 } = {}) {
   const host = new URL(config.jumpserver.baseUrl).host;
   const pwKey = { baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'password' };
   const attemptKey = { ...pwKey, kind: 'password-attempt' };
+  const cancelAc = new AbortController();
+  const triggerCancel = () => {
+    if (!cancelAc.signal.aborted) {
+      cancelAc.abort(Object.assign(new Error('用户已取消本次登录'), { code: 'aborted' }));
+    }
+  };
+  const onProcessSigint = () => triggerCancel();
+  process.on('SIGINT', onProcessSigint);
+  if (signal) {
+    if (signal.aborted) triggerCancel();
+    else signal.addEventListener('abort', triggerCancel, { once: true });
+  }
 
   const sessionPool = pool ?? new SessionPool(config, {
     ...(api ? { api } : {}),
@@ -287,7 +418,7 @@ export async function authLogin({
       '',
     ].join('\n'));
 
-    const prompter = createPrompter(input, output);
+    const prompter = createPrompter(input, output, { onInterrupt: triggerCancel });
     let challengeActive = true;
     const cancelActive = async () => {
       if (!challengeActive) return;
@@ -301,6 +432,11 @@ export async function authLogin({
 
     try {
       for (;;) {
+        if (cancelAc.signal.aborted) {
+          await cancelActive();
+          output.write('已取消本次登录\n');
+          return { status: 'cancelled', challengeId: ch.challengeId };
+        }
         const remainingMs = ch.expiresAt - now();
         if (remainingMs <= 0) {
           await cancelActive();
@@ -322,7 +458,7 @@ export async function authLogin({
           clearTimeout(expiryTimer);
         }
 
-        if (raw === null || raw.trim() === '') {
+        if (cancelAc.signal.aborted || raw === null || raw.trim() === '') {
           await cancelActive();
           output.write('已取消本次登录\n');
           return { status: 'cancelled', challengeId: ch.challengeId };
@@ -334,16 +470,39 @@ export async function authLogin({
           continue;
         }
 
+        const submitAc = new AbortController();
+        const onCancelSubmit = () => submitAc.abort(cancelAc.signal.reason);
+        if (cancelAc.signal.aborted) onCancelSubmit();
+        else cancelAc.signal.addEventListener('abort', onCancelSubmit, { once: true });
+
         let res;
+        let completed = false;
         try {
           res = await withTimeout(
-            sessionPool.completeOtpChallenge({ challengeId: ch.challengeId, code }),
+            sessionPool.completeOtpChallenge({ challengeId: ch.challengeId, code, signal: submitAc.signal }),
             stepTimeoutMs,
             '提交 MFA 动态码',
           );
+          completed = true;
         } catch (e) {
+          if (cancelAc.signal.aborted) {
+            await cancelActive();
+            output.write('已取消本次登录\n');
+            return { status: 'cancelled', challengeId: ch.challengeId };
+          }
           challengeActive = sessionPool.challenges.has(ch.challengeId);
           throw e;
+        } finally {
+          cancelAc.signal.removeEventListener('abort', onCancelSubmit);
+          if (!completed && !submitAc.signal.aborted) {
+            submitAc.abort(Object.assign(new Error('提交超时或已中止'), { code: 'aborted' }));
+          }
+        }
+
+        if (cancelAc.signal.aborted) {
+          await cancelActive();
+          output.write('已取消本次登录\n');
+          return { status: 'cancelled', challengeId: ch.challengeId };
         }
 
         if (res?.authenticated) {
@@ -380,6 +539,8 @@ export async function authLogin({
       if (challengeActive) await cancelActive();
     }
   } finally {
+    process.off('SIGINT', onProcessSigint);
+    signal?.removeEventListener('abort', triggerCancel);
     if (!pool) sessionPool.closeAll('cli-exit', { clearPersisted: false });
   }
 }

@@ -80,22 +80,63 @@ export function lineReader(onMessage) {
   };
 }
 
+const UNCERTAIN_EXEC_MSG = '命令可能已发出，执行结果未知，请勿盲目重试非幂等操作';
+
 /** 发一个请求，等一个响应。连接失败时 error.code 为 ENOENT/ECONNREFUSED 等。 */
-export function request(op, args = {}, { dir = runtimeDir(), timeoutMs = 30_000, expectedBuildId, options } = {}) {
+export function request(op, args = {}, { dir = runtimeDir(), timeoutMs = 30_000, deadlineAt, expectedBuildId, options, now = Date.now } = {}) {
   return new Promise((resolve, reject) => {
+    const effectiveDeadlineAt = Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
+    const waitMs = Number.isFinite(deadlineAt) ? Math.max(1, Math.min(timeoutMs, deadlineAt - now())) : timeoutMs;
     const sock = connect(endpoint(dir));
     let settled = false;
+    let dispatched = false;
     const done = (fn, v) => { if (!settled) { settled = true; clearTimeout(timer); sock.destroy(); fn(v); } };
-    const timer = setTimeout(() => done(reject, Object.assign(new Error(`broker 响应超时（${Math.round(timeoutMs / 1000)}s）`), { code: 'ETIMEDOUT' })), timeoutMs);
-    sock.on('error', (e) => done(reject, e));
-    sock.on('close', () => done(reject, Object.assign(new Error('broker 意外断开'), { code: 'EBROKERCLOSED' })));
+    const timer = setTimeout(() => {
+      const base = `broker 响应超时（${Math.round(waitMs / 1000)}s）`;
+      const msg = dispatched ? `${base}：${UNCERTAIN_EXEC_MSG}` : base;
+      done(reject, Object.assign(new Error(msg), {
+        code: 'ETIMEDOUT',
+        dispatched,
+        ...(dispatched ? { uncertain: true } : {}),
+      }));
+    }, waitMs);
+    sock.on('error', (e) => done(reject, Object.assign(e, dispatched ? { dispatched: true, uncertain: true } : {})));
+    sock.on('close', () => {
+      const msg = dispatched ? `broker 意外断开：${UNCERTAIN_EXEC_MSG}` : 'broker 意外断开';
+      done(reject, Object.assign(new Error(msg), {
+        code: 'EBROKERCLOSED',
+        dispatched,
+        ...(dispatched ? { uncertain: true } : {}),
+      }));
+    });
     sock.on('data', lineReader((line) => {
       let msg;
       try { msg = JSON.parse(line); } catch { return done(reject, new Error('broker 返回了无法解析的数据')); }
+      if (msg?.event === 'dispatched') {
+        dispatched = true;
+        return;
+      }
       if (msg.ok) done(resolve, msg.result);
-      else done(reject, Object.assign(new Error(msg.error), { code: msg.code || 'EBROKER' }));
+      else {
+        const isDispatched = Boolean(msg.dispatched || dispatched);
+        const errMsg = isDispatched && !String(msg.error ?? '').includes('执行结果未知')
+          ? `${msg.error}（${UNCERTAIN_EXEC_MSG}）`
+          : msg.error;
+        done(reject, Object.assign(new Error(errMsg), {
+          code: msg.code || 'EBROKER',
+          dispatched: isDispatched,
+          ...(isDispatched ? { uncertain: true } : {}),
+        }));
+      }
     }));
-    sock.on('connect', () => sock.write(JSON.stringify({ token: readToken(dir), op, args, expectedBuildId, ...(options ? { options } : {}) }) + '\n'));
+    sock.on('connect', () => sock.write(JSON.stringify({
+      token: readToken(dir),
+      op,
+      args,
+      expectedBuildId,
+      deadlineAt: effectiveDeadlineAt,
+      ...(options ? { options } : {}),
+    }) + '\n'));
   });
 }
 

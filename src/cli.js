@@ -59,6 +59,7 @@ async function runAuth(action, args = []) {
   const store = createSecretStore();
   const pwKey = { baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'password' };
   const sessKey = { baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'session' };
+  const fenceKey = { baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'session-fence' };
   const attemptKey = { ...pwKey, kind: 'password-attempt' };
 
   if (action === 'save') {
@@ -100,12 +101,17 @@ async function runAuth(action, args = []) {
         try {
           const parsed = JSON.parse(raw);
           if (parsed?.expiresAt && parsed.user === config.user && parsed.baseUrl === config.jumpserver.baseUrl) {
-            const rem = Math.max(0, Math.round((parsed.expiresAt - Date.now()) / 60_000));
-            savedSession = {
-              expiresAt: new Date(parsed.expiresAt).toISOString(),
-              remainingMinutes: rem,
-              expired: Date.now() >= parsed.expiresAt,
-            };
+            const fenceOk = typeof parsed.fenceId === 'string' && parsed.fenceId
+              ? await store.get(fenceKey) === parsed.fenceId
+              : true;
+            if (fenceOk) {
+              const rem = Math.max(0, Math.round((parsed.expiresAt - Date.now()) / 60_000));
+              savedSession = {
+                expiresAt: new Date(parsed.expiresAt).toISOString(),
+                remainingMinutes: rem,
+                expired: Date.now() >= parsed.expiresAt,
+              };
+            }
           }
         } catch { /* 忽略损坏记录 */ }
       }
@@ -178,7 +184,16 @@ async function run() {
             const { createSecretStore } = await import('./secret-store.js');
             const cfg = loadConfig();
             const store = createSecretStore();
-            if (store.available) await store.del({ baseUrl: cfg.jumpserver.baseUrl, user: cfg.user, kind: 'session' });
+            if (store.available) {
+              const base = { baseUrl: cfg.jumpserver.baseUrl, user: cfg.user };
+              const results = await Promise.allSettled([
+                store.del({ ...base, kind: 'session' }),
+                store.del({ ...base, kind: 'session-fence' }),
+              ]);
+              for (const r of results) {
+                if (r.status === 'rejected') throw r.reason;
+              }
+            }
           } catch (err) {
             if (err.cause?.code !== 'ENOENT') throw err;
           }
