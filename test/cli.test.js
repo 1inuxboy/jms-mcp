@@ -123,3 +123,61 @@ test('CLI 在线 auth clear：broker 在接受注销连接前退出时以失败�
   });
   await assert.rejects(run('auth', 'clear'), { code: 1, stderr: /ENOENT|ECONNREFUSED|broker/, stdout: '' });
 });
+
+test('CLI help 与 auth login 参数校验（无需配置文件）', async (t) => {
+  const { run } = setup(t);
+  const help = await run('--help');
+  assert.match(help.stdout, /auth login \[--force\]/);
+  const loginHelp = await run('auth', 'login', '--help');
+  assert.match(loginHelp.stdout, /--force/);
+  await assert.rejects(run('auth', 'login', '--unknown-flag'), { code: 1, stderr: /未知选项/ });
+});
+
+test('CLI auth login：缺托管密码（及 win32 锁冲突）时安全退出并引导 auth save，不触发弹窗', async (t) => {
+  const { dir, path, run } = setup(t);
+  writeFileSync(path, JSON.stringify(RAW));
+  await assert.rejects(run('auth', 'login'), { code: 1, stderr: /未找到.*auth save/, stdout: '' });
+
+  if (process.platform === 'win32') {
+    const store = createWindowsDpapiStore({ dir });
+    const key = { baseUrl: config.jumpserver.baseUrl, user: config.user };
+    await store.set({ ...key, kind: 'password' }, 'fixture-only');
+    await store.set({ ...key, kind: 'password-attempt' }, 'fixture-lock');
+    await assert.rejects(run('auth', 'login'), { code: 1, stderr: /防重放锁定.*auth save/, stdout: '' });
+  }
+});
+
+test('CLI auth login：运行中的 mock broker 已有有效登录态时直接输出有效期并退出 0', async (t) => {
+  const { dir, path, run } = setup(t);
+  writeFileSync(path, JSON.stringify(RAW));
+  const expiresAt = new Date(Date.now() + 3600_000).toISOString();
+  const messages = await serve(t, dir, ({ op }) => {
+    if (op === 'hello') return { ok: true, result: { authIdentity, activeSessions: 1, buildId: 'b1' } };
+    if (op === 'list') return { ok: true, result: { activeSessions: [{ expiresAt, remainingMinutes: 60 }] } };
+    return { ok: false, error: 'unexpected op' };
+  });
+  const res = await run('auth', 'login');
+  assert.match(res.stdout, /无需重新登录/);
+  assert.match(res.stdout, /运行中的 broker/);
+  assert.match(res.stdout, new RegExp(expiresAt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.deepEqual(messages.map((m) => m.op), ['hello', 'list']);
+});
+
+test('CLI auth login：win32 下已有有效 DPAPI 登录态时直接短路退出 0（不发网络请求）', { skip: process.platform !== 'win32' }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'jms-cli-dpapi-'));
+  const path = join(dir, 'config.json');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(path, JSON.stringify(RAW));
+  const store = createWindowsDpapiStore({ dir });
+  const now = Date.now();
+  const expiresAt = now + 3600_000;
+  await store.set(
+    { baseUrl: config.jumpserver.baseUrl, user: config.user, kind: 'session' },
+    JSON.stringify({ token: 'fixture-token', user: config.user, baseUrl: config.jumpserver.baseUrl, readyAt: now, expiresAt }),
+  );
+  const env = { ...process.env, JMS_MCP_CONFIG: path, JMS_MCP_RUNTIME_DIR: dir };
+  const res = await exec(process.execPath, [cli, 'auth', 'login'], { env, timeout: 10_000, windowsHide: true });
+  assert.match(res.stdout, /无需重新登录/);
+  assert.match(res.stdout, /windows-dpapi/);
+  assert.doesNotMatch(res.stdout, /fixture-token/);
+});

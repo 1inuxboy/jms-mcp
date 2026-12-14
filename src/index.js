@@ -13,6 +13,8 @@ import { LOGIN_BUDGET_MS, SessionPool } from './session.js';
 
 const AUTO_DECLINE_THRESHOLD_MS = 500;
 const OTP_CODE_RE = /^[0-9]{6,8}$/;
+/** challenge 模式下 IPC 额外预算（网络 + 发起挑战，不叠加 22 分钟桌面弹窗等待） */
+export const CHALLENGE_IPC_OVERHEAD_MS = 30_000;
 
 function text(obj) {
   return { content: [{ type: 'text', text: typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2) }] };
@@ -131,7 +133,7 @@ export function brokerBackend({ cfgPath = configPath(), ensure = ensureBroker, c
       const otpMode = opts.otpMode ?? (hello.otpChannel && hello.otpChannel !== 'prompt' ? 'challenge' : 'prompt');
       const callOpts = {
         expectedBuildId: hello.buildId,
-        timeoutMs: (args.timeout_sec ?? DEFAULT_TIMEOUT_SEC) * 1000 + LOGIN_BUDGET_MS,
+        timeoutMs: (args.timeout_sec ?? DEFAULT_TIMEOUT_SEC) * 1000 + (otpMode === 'prompt' ? LOGIN_BUDGET_MS : CHALLENGE_IPC_OVERHEAD_MS),
         ...(otpMode !== 'prompt' ? { options: { otpMode } } : {}),
       };
       return call('exec', args, callOpts);

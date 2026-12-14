@@ -1,6 +1,5 @@
 // jms 业务逻辑：资产/账号校验、主机名核对、执行与注销。broker 与进程内模式共用。
 import { resolveAccount } from './config.js';
-import { headlessReason } from './prompt.js';
 import { SessionPool } from './session.js';
 
 export const DEFAULT_TIMEOUT_SEC = 60;
@@ -48,14 +47,16 @@ export class JmsService {
   }
 
   /** 每个（资产, 账号）首次使用前核对主机名，防止资产配错时在别的机器上执行。 */
-  async #verifyHostname(asset, account, timeoutMs) {
+  async #verifyHostname(asset, account, timeoutMs, { otpMode = 'prompt' } = {}) {
     if (!asset.expectHostname) return;
-    // 先确保登录态有效：已过期时在这里重新登录，generation 才反映当前登录
-    await this.pool.ensureLogin({ asset: asset.name, account, privileged: asset.privilegedAccounts.includes(account) });
+    // prompt 模式下先确保登录态有效，使 generation 反映当前登录；challenge 模式禁止静默拉起弹窗
+    if (otpMode !== 'challenge') {
+      await this.pool.ensureLogin({ asset: asset.name, account, privileged: asset.privilegedAccounts.includes(account) });
+    }
     const key = `${asset.name}|${account}`;
     if (this.verifiedGeneration !== this.pool.generation) { this.verified.clear(); this.verifiedGeneration = this.pool.generation; }
     if (this.verified.has(key)) return;
-    const r = await this.pool.run(asset, account, 'hostname', Math.min(timeoutMs, 15_000));
+    const r = await this.pool.run(asset, account, 'hostname', Math.min(timeoutMs, 15_000), { otpMode });
     const got = r.stdout.trim().split('.')[0];
     if (r.exitCode !== 0 || got !== asset.expectHostname) {
       throw new Error(`主机名核对失败：期望 ${asset.expectHostname}，实际 ${got || '(空)'}，未执行命令`);
@@ -78,6 +79,7 @@ export class JmsService {
     try {
       if (otpMode === 'challenge') {
         if (this.pool.secretStore?.available) await this.pool.init();
+        if (!this.pool.hasValidSession()) await this.pool.restoreSession();
         if (!this.pool.hasValidSession()) {
           const trigger = { asset: asset.name, account: acc, privileged: asset.privilegedAccounts.includes(acc) };
           const ch = await this.pool.beginOtpChallenge(trigger);
@@ -95,16 +97,14 @@ export class JmsService {
             };
           }
           if (ch.status === 'no_saved_password') {
-            if (this.config.auth?.otpChannel === 'chat' || headlessReason()) {
-              throw new Error(ch.blocked
-                ? '本机托管密码的防重放保护已触发（上次登录中断或旧密未能清除）。请先在电脑终端执行 node src/cli.js auth save 重新保存密码'
-                : '本机系统凭据库尚未保存 JumpServer 登录密码，无法通过聊天完成认证。请先在电脑终端执行 node src/cli.js auth save 保存密码');
-            }
+            throw new Error(ch.blocked
+              ? '本机托管密码的防重放保护已触发（上次登录中断或旧密未能清除），未触发弹窗。请先在电脑终端执行 node src/cli.js auth save 重新保存密码，再执行 node src/cli.js auth login 或重试'
+              : '本机系统凭据库尚未保存 JumpServer 登录密码，无法在 challenge 模式下认证（未触发弹窗）。请先在电脑终端执行 node src/cli.js auth save 保存密码，再执行 node src/cli.js auth login 或重试');
           }
         }
       }
-      await this.#verifyHostname(asset, acc, sec * 1000);
-      const r = await this.pool.run(asset, acc, remoteCmd, timeoutMs);
+      await this.#verifyHostname(asset, acc, sec * 1000, { otpMode });
+      const r = await this.pool.run(asset, acc, remoteCmd, timeoutMs, { otpMode });
       const remoteTimedOut = wrap && !r.timedOut && REMOTE_TIMEOUT_CODES.has(r.exitCode);
       let note;
       if (remoteTimedOut) note = `超过 ${sec}s，远端 timeout 已结束该命令及其子进程（退出码 ${r.exitCode}；若命令本身就以 124/137 退出会被误判为超时）`;
@@ -122,7 +122,7 @@ export class JmsService {
         sessionExpiresAt: new Date(r.sessionExpiresAt).toISOString(),
       };
     } catch (e) {
-      throw new Error(`${asset.name} / ${acc}: ${e.message}`);
+      throw Object.assign(new Error(`${asset.name} / ${acc}: ${e.message}`), e.code ? { code: e.code } : {});
     }
   }
 

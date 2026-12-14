@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
-import { mkdtempSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { fstatSync, mkdtempSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startBroker } from '../src/broker.js';
-import { buildId, ensureBroker, request, tokenPath } from '../src/ipc.js';
-import { brokerBackend, inprocessBackend } from '../src/index.js';
+import { buildId, ensureBroker, request, spawnBroker, tokenPath } from '../src/ipc.js';
+import { CHALLENGE_IPC_OVERHEAD_MS, brokerBackend, inprocessBackend } from '../src/index.js';
+import { authLogin } from '../src/auth-login.js';
 import { authIdentityOf } from '../src/config.js';
 import { createMemorySecretStore } from '../src/secret-store.js';
 import { JmsService } from '../src/service.js';
@@ -317,4 +318,120 @@ test('进程内模式保留密码托管，并与 broker 的持久化登录态隔
   assert.deepEqual(list.activeSessions, []);
   await backend.logout();
   assert.equal(await store.has(key), true);
+});
+
+test('MCP 后端：challenge 模式下 exec 的 IPC 超时不叠加 LOGIN_BUDGET_MS', async () => {
+  for (const otpChannel of ['auto', 'chat']) {
+    const calls = [];
+    const backend = brokerBackend({
+      cfgPath: '/nonexistent',
+      ensure: async () => ({ buildId: 'x', otpChannel }),
+      call: async (op, args, opts) => { calls.push({ op, args, opts }); return {}; },
+    });
+    await backend.exec({ asset: 'web-1', command: 'id', timeout_sec: 15 });
+    assert.equal(calls[0].opts.timeoutMs, 15_000 + CHALLENGE_IPC_OVERHEAD_MS);
+    assert.equal(calls[0].opts.timeoutMs < 15_000 + LOGIN_BUDGET_MS, true);
+    assert.deepEqual(calls[0].opts.options, { otpMode: 'challenge' });
+  }
+
+  // prompt 模式仍保留 LOGIN_BUDGET_MS
+  const promptCalls = [];
+  const promptBackend = brokerBackend({
+    cfgPath: '/nonexistent',
+    ensure: async () => ({ buildId: 'x', otpChannel: 'prompt' }),
+    call: async (op, args, opts) => { promptCalls.push({ op, opts }); return {}; },
+  });
+  await promptBackend.exec({ asset: 'web-1', command: 'id', timeout_sec: 15 });
+  assert.equal(promptCalls[0].opts.timeoutMs, 15_000 + LOGIN_BUDGET_MS);
+});
+
+test('常驻 broker：内存无 session 时自动懒加载外部 auth login 新写入的有效 session（无需重启 broker）', async (t) => {
+  const secretStore = createMemorySecretStore();
+  const pwKey = { baseUrl: 'https://koko.test', user: 'alice', kind: 'password' };
+  await secretStore.set(pwKey, 'pw-saved');
+
+  let now = 1_000_000;
+  const dir = mkdtempSync(join(tmpdir(), 'jms-broker-lazy-'));
+  const cfgPath = join(dir, 'config.json');
+  writeFileSync(cfgPath, JSON.stringify(RAW));
+
+  const { pool, config, api, passwords, prompts } = makePool({}, { secretStore, now: () => now });
+  const b = await startBroker({ dir, cfgPath, service: new JmsService(config, pool), log: () => {}, exit: () => {} });
+  t.after(async () => { await b.stop('测试结束', { clearPersisted: false }); rmSync(dir, { recursive: true, force: true }); });
+
+  const backend = brokerBackend({
+    cfgPath,
+    ensure: (opts) => ensureBroker({ ...opts, dir }),
+    call: (op, args, opts) => request(op, args, { ...opts, dir }),
+  });
+
+  // 1. 初始无登录态
+  assert.equal((await backend.list()).activeSessions.length, 0);
+
+  // 2. 外部进程（模拟独立终端 auth login）向同一凭据库写入 session
+  const { PassThrough } = await import('node:stream');
+  const input = new PassThrough();
+  input.end('123456\n');
+  const extPool = makePool({}, { secretStore, now: () => now });
+  const loginRes = await authLogin({
+    config: extPool.config,
+    secretStore,
+    pool: extPool.pool,
+    probeBroker: async () => null,
+    input,
+    output: { write() { return true; } },
+    errOutput: { write() { return true; } },
+    now: () => now,
+  });
+  assert.equal(loginRes.status, 'authenticated');
+  extPool.pool.closeAll('cli-exit', { clearPersisted: false });
+
+  // 3. 运行中的常驻 broker 无需重启：先测试直接 exec 也能懒加载并执行命令
+  const execRes = await backend.exec({ asset: 'web-1', command: 'uptime' });
+  assert.equal(execRes.exitCode, 0);
+  assert.equal(api.logins, 0);
+  assert.equal(passwords(), 0);
+  assert.equal(prompts(), 0);
+
+  // 4. list 也能看到外部登录态，即使在内存中旧登录态已过期后外部重新 auth login
+  now += config.ttlMs + 10_000; // 原内存登录态到达有效期
+  const sessKey = { baseUrl: 'https://koko.test', user: 'alice', kind: 'session' };
+  await secretStore.set(sessKey, JSON.stringify({
+    token: 'fresh-external-token',
+    user: 'alice',
+    baseUrl: 'https://koko.test',
+    readyAt: now,
+    expiresAt: now + 3600_000,
+  }));
+  const listed = await backend.list();
+  assert.equal(listed.activeSessions.length, 1);
+  assert.equal(listed.activeSessions[0].remainingMinutes, 60);
+  assert.equal((await backend.exec({ asset: 'web-1', command: 'id' })).exitCode, 0);
+});
+
+test('spawnBroker：child.unref() 后及 spawn 异常时均立即关闭父进程日志文件句柄', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'jms-spawn-fd-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  let capturedFd;
+  let unreffed = false;
+  spawnBroker(dir, process.env, {
+    spawnImpl(_cmd, _args, opts) {
+      capturedFd = opts.stdio[1];
+      assert.equal(opts.stdio[2], capturedFd);
+      assert.equal(fstatSync(capturedFd).isFile(), true);
+      return { unref() { unreffed = true; } };
+    },
+  });
+  assert.equal(unreffed, true);
+  assert.throws(() => fstatSync(capturedFd), (e) => e.code === 'EBADF');
+
+  let failedFd;
+  assert.throws(() => spawnBroker(dir, process.env, {
+    spawnImpl(_cmd, _args, opts) {
+      failedFd = opts.stdio[1];
+      throw new Error('模拟 spawn 失败');
+    },
+  }), /模拟 spawn 失败/);
+  assert.throws(() => fstatSync(failedFd), (e) => e.code === 'EBADF');
 });

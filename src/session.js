@@ -167,6 +167,7 @@ export function execOnce(client, command, timeoutMs, killGraceMs = KILL_GRACE_MS
 
 export class SessionPool {
   #initPromise = null;
+  #restorePromise = null;
   #storeQueue = Promise.resolve();
   #pendingChallenge = null;
 
@@ -233,7 +234,7 @@ export class SessionPool {
   hasValidSession() {
     const cur = this.sessions.get(LOGIN_KEY);
     if (cur && this.now() < cur.expiresAt) return true;
-    if (cur) this.close(LOGIN_KEY, '已到有效期');
+    if (cur) this.close(LOGIN_KEY, '已到有效期', { clearPersisted: false });
     return false;
   }
 
@@ -276,6 +277,8 @@ export class SessionPool {
   }
 
   #installSession({ token, user, readyAt, expiresAt }, persisted) {
+    const prev = this.sessions.get(LOGIN_KEY);
+    if (prev?.timer) clearTimeout(prev.timer);
     const entry = { token, user, readyAt, expiresAt, persisted, timer: null };
     entry.timer = setTimeout(() => this.close(LOGIN_KEY, '到达有效期'), Math.max(0, expiresAt - this.now()));
     if (typeof entry.timer.unref === 'function') entry.timer.unref();
@@ -300,12 +303,24 @@ export class SessionPool {
     return this.#initPromise;
   }
 
-  /** 从系统凭据库恢复未过期登录态（按 baseUrl 与 user 严格匹配）。 */
+  /** 从系统凭据库恢复未过期登录态（按 baseUrl 与 user 严格匹配）。并发调用共用同一次读取。 */
   async restoreSession() {
-    if (!this.#usePersistSession() || this.sessions.has(LOGIN_KEY)) return false;
+    if (!this.#usePersistSession() || this.hasValidSession()) return false;
+    if (!this.#restorePromise) {
+      const p = this.#restoreSessionOnce().finally(() => {
+        if (this.#restorePromise === p) this.#restorePromise = null;
+      });
+      this.#restorePromise = p;
+    }
+    return this.#restorePromise;
+  }
+
+  async #restoreSessionOnce() {
+    if (!this.#usePersistSession() || this.hasValidSession()) return false;
     const epoch = this.logoutEpoch;
     const raw = await this.secretStore.get(this.#secretKey('session')).catch(() => null);
     if (!raw || epoch !== this.logoutEpoch) return false;
+    if (this.hasValidSession()) return true;
     let parsed;
     try {
       parsed = JSON.parse(raw);
@@ -331,7 +346,9 @@ export class SessionPool {
       await this.clearPersistedSession();
       return false;
     }
+    if (epoch !== this.logoutEpoch) return false;
     this.#installSession({ token: parsed.token, user: parsed.user, readyAt, expiresAt }, true);
+    this.#clearAllChallenges('已恢复登录态');
     this.log(`已从系统凭据库恢复登录态 ${parsed.user}，有效期至 ${new Date(expiresAt).toISOString()}`);
     return true;
   }
@@ -341,9 +358,13 @@ export class SessionPool {
     const epoch = this.logoutEpoch;
     if (this.secretStore?.available) await this.init();
     this.#assertEpoch(epoch);
+    if (!this.hasValidSession()) {
+      await this.restoreSession();
+      this.#assertEpoch(epoch);
+    }
     const cur = this.sessions.get(LOGIN_KEY);
     if (cur && this.now() < cur.expiresAt) return cur;
-    if (cur) this.close(LOGIN_KEY, '已到有效期');
+    if (cur) this.close(LOGIN_KEY, '已到有效期', { clearPersisted: false });
     if (!this.pending.has(LOGIN_KEY)) {
       const p = this.#login(context).finally(() => { if (this.pending.get(LOGIN_KEY) === p) this.pending.delete(LOGIN_KEY); });
       this.pending.set(LOGIN_KEY, p);
@@ -480,11 +501,15 @@ export class SessionPool {
    * 发起两阶段 OTP 挑战（供 MCP Elicitation 填空卡片或手机端聊天回复使用）。
    * 仅使用本机凭据库已托管的密码，绝不通过聊天或表单索要密码。
    */
-  async beginOtpChallenge(context = null) {
+  async beginOtpChallenge(context = null, { force = false } = {}) {
     const epoch = this.logoutEpoch;
     if (this.secretStore?.available) await this.init();
     this.#assertEpoch(epoch);
-    if (this.hasValidSession()) {
+    if (!force && !this.hasValidSession()) {
+      await this.restoreSession();
+      this.#assertEpoch(epoch);
+    }
+    if (!force && this.hasValidSession()) {
       return { alreadyAuthenticated: true, sessionExpiresAt: this.sessions.get(LOGIN_KEY).expiresAt };
     }
     if (!this.#useSavedPassword()) {
@@ -733,12 +758,30 @@ export class SessionPool {
    * 登录态失效（401）时重新登录一次；账号别名过期时刷新一次资产信息。
    * @returns {Promise<Awaited<ReturnType<typeof execOnce>> & {sessionExpiresAt: number}>}
    */
-  async run(asset, account, command, timeoutMs) {
+  async run(asset, account, command, timeoutMs, { otpMode = 'prompt' } = {}) {
     const epoch = this.logoutEpoch;
     let relogged = false;
     let refreshed = false;
     for (;;) {
-      const login = await this.ensureLogin({ asset: asset.name, account, privileged: asset.privilegedAccounts.includes(account) });
+      let login;
+      if (otpMode === 'challenge') {
+        if (this.secretStore?.available) await this.init();
+        this.#assertEpoch(epoch);
+        if (!this.hasValidSession()) {
+          await this.restoreSession();
+          this.#assertEpoch(epoch);
+        }
+        login = this.sessions.get(LOGIN_KEY);
+        if (!login || this.now() >= login.expiresAt) {
+          if (login) this.close(LOGIN_KEY, '已到有效期', { clearPersisted: false });
+          throw Object.assign(
+            new Error('当前无有效 JumpServer 登录态（challenge 模式禁止弹窗）。请重新发起动态码验证，或在终端执行 node src/cli.js auth login'),
+            { code: 'unauthorized' },
+          );
+        }
+      } else {
+        login = await this.ensureLogin({ asset: asset.name, account, privileged: asset.privilegedAccounts.includes(account) });
+      }
       let client;
       try {
         const { assetId, alias } = await this.#resolve(login, asset, account);
@@ -751,6 +794,12 @@ export class SessionPool {
             if (this.#usePersistSession()) await this.clearPersistedSession();
           }
           this.#assertEpoch(epoch);
+          if (otpMode === 'challenge') {
+            throw Object.assign(
+              new Error('JumpServer 登录态已失效（401），已清除旧登录态（challenge 模式禁止弹窗）。请重新执行命令发起 MFA 动态码验证，或在终端执行 node src/cli.js auth login'),
+              { code: 'unauthorized' },
+            );
+          }
           if (!relogged) { relogged = true; continue; }
         }
         if (e.code === 'perm_account_invalid' && !refreshed) { refreshed = true; this.assetCache.delete(asset.name); this.generation++; continue; }
@@ -782,6 +831,7 @@ export class SessionPool {
 
   closeAll(reason, opts = {}) {
     this.logoutEpoch++; // 使进行中的登录作废；后续调用另起一次登录
+    this.#restorePromise = null;
     this.pending.delete(LOGIN_KEY);
     this.#clearAllChallenges(reason ?? '注销');
     return Number(this.close(LOGIN_KEY, reason, opts));

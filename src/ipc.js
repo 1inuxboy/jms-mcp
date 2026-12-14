@@ -4,7 +4,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { chmodSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -102,15 +102,19 @@ export function request(op, args = {}, { dir = runtimeDir(), timeoutMs = 30_000,
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isDown = (e) => ['ENOENT', 'ECONNREFUSED', 'EBROKERCLOSED'].includes(e.code);
 
-function spawnBroker(dir, env) {
+export function spawnBroker(dir, env, { spawnImpl = spawn } = {}) {
   const log = openSync(logPath(dir), 'a', 0o600);
-  const child = spawn(process.execPath, [CLI_PATH, 'broker'], {
-    detached: true,
-    stdio: ['ignore', log, log],
-    windowsHide: true,
-    env,
-  });
-  child.unref();
+  try {
+    const child = spawnImpl(process.execPath, [CLI_PATH, 'broker'], {
+      detached: true,
+      stdio: ['ignore', log, log],
+      windowsHide: true,
+      env,
+    });
+    child.unref();
+  } finally {
+    closeSync(log);
+  }
 }
 
 /**

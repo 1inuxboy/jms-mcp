@@ -282,3 +282,79 @@ test('broker 端到端两阶段 OTP：exec 返回 otp_required，挑战期间拒
   assert.equal(passwords(), 0);
   assert.equal(prompts(), 0);
 });
+
+test('P0 防穿透：otpMode=challenge + otpChannel=auto 遇无密、防重放锁或 401 均严禁触发弹窗', async () => {
+  // 1. otpChannel=auto 且无保存密码：直接拒绝，绝不穿透到 ensureLogin/弹窗
+  const emptyStore = createMemorySecretStore();
+  const noPw = makePool({}, { secretStore: emptyStore });
+  assert.equal(noPw.config.auth.otpChannel, 'auto');
+  await assert.rejects(
+    new JmsService(noPw.config, noPw.pool).exec({ asset: 'web-1', command: 'id' }, { otpMode: 'challenge' }),
+    /尚未保存 JumpServer 登录密码/,
+  );
+  assert.equal(noPw.passwords(), 0);
+  assert.equal(noPw.prompts(), 0);
+  assert.equal(noPw.api.logins, 0);
+
+  // 2. otpChannel=auto 且存在 password-attempt 锁（blocked: true）：直接报错，绝不触发弹窗
+  const lockedStore = createMemorySecretStore();
+  await lockedStore.set(PW_KEY, 'pw-saved');
+  await lockedStore.set({ ...PW_KEY, kind: 'password-attempt' }, 'orphan-lock');
+  const blocked = makePool({}, { secretStore: lockedStore });
+  await assert.rejects(
+    new JmsService(blocked.config, blocked.pool).exec({ asset: 'web-1', command: 'id' }, { otpMode: 'challenge' }),
+    /防重放保护已触发/,
+  );
+  assert.equal(blocked.passwords(), 0);
+  assert.equal(blocked.prompts(), 0);
+  assert.equal(blocked.api.logins, 0);
+
+  // 3. otpChannel=auto 且已恢复的登录态遭遇 401 unauthorized（含 hostname 核对与无 hostname 核对两种路径）：
+  //    清除失效会话并报错，严禁在 pool.run() 内部静默调用 ensureLogin() 弹窗
+  for (const expectHostname of ['web-1', null]) {
+    const store = createMemorySecretStore();
+    await store.set(PW_KEY, 'pw-saved');
+    const sessKey = { ...PW_KEY, kind: 'session' };
+    const now = 1_000_000;
+    await store.set(sessKey, JSON.stringify({
+      token: 'stale-token',
+      user: 'alice',
+      baseUrl: 'https://koko.test',
+      readyAt: now,
+      expiresAt: now + 3600_000,
+    }));
+    const rawCfg = structuredClone(RAW);
+    rawCfg.assets['web-1'].expectHostname = expectHostname;
+    const { pool, config, api, passwords, prompts } = makePool({ unauthorizedOnce: true }, { secretStore: store, now: () => now + 1_000 }, rawCfg);
+    const svc = new JmsService(config, pool);
+
+    await assert.rejects(
+      svc.exec({ asset: 'web-1', command: 'id' }, { otpMode: 'challenge' }),
+      (e) => e.code === 'unauthorized' && /401/.test(e.message) && /禁止弹窗/.test(e.message),
+    );
+    assert.equal(passwords(), 0);
+    assert.equal(prompts(), 0);
+    assert.equal(api.logins, 0);
+    assert.equal(pool.hasValidSession(), false);
+    assert.equal(await store.has(sessKey), false);
+
+    // 下一条 challenge 模式调用应正常发起两阶段 OTP 挑战（0 弹窗）
+    const next = await svc.exec({ asset: 'web-1', command: 'id' }, { otpMode: 'challenge' });
+    assert.equal(next.status, 'otp_required');
+    assert.equal(passwords(), 0);
+    assert.equal(prompts(), 0);
+    assert.equal(api.logins, 1);
+    pool.closeAll();
+  }
+
+  // 4. 直接调用 pool.run(..., { otpMode: 'challenge' }) 在无会话时也绝不触发弹窗
+  const directStore = createMemorySecretStore();
+  await directStore.set(PW_KEY, 'pw-saved');
+  const direct = makePool({}, { secretStore: directStore });
+  await assert.rejects(
+    direct.pool.run(direct.config.assets['web-1'], 'ops', 'id', 1000, { otpMode: 'challenge' }),
+    (e) => e.code === 'unauthorized' && /禁止弹窗/.test(e.message),
+  );
+  assert.equal(direct.passwords(), 0);
+  assert.equal(direct.prompts(), 0);
+});

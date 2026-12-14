@@ -44,7 +44,7 @@ jms-mcp/
 ├── README.md            本文件（索引）
 ├── docs/                使用文档
 ├── config.example.json  配置模板（复制到 ~/.jms-mcp/config.json 后修改）
-├── src/                 源码（cli / index / broker / ipc / session / secret-store / jumpserver / service / config / prompt）
+├── src/                 源码（cli / auth-login / index / broker / ipc / session / secret-store / jumpserver / service / config / prompt）
 ├── test/                单元与 broker 测试
 └── package.json
 ```
@@ -59,6 +59,19 @@ jms-mcp/
 | Linux 与 SSH 远程会话 | 不支持，没有桌面弹窗，会直接报错而不是卡住 |
 | 网络 | 本机能访问自己的 JumpServer HTTPS 入口和 KoKo SSH 端口 |
 | JumpServer 账号 | 已绑定 MFA（动态码方式），目标资产与账号已授权给你。**不再需要 SSH 私钥** |
+
+## 常用命令
+
+安装后可通过 `node src/cli.js`（或通过 `package.json` 的 `bin` 注册的 `jms-mcp` 命令）管理认证与后台 broker：
+
+```bash
+node src/cli.js auth save             # 弹窗保存 JumpServer 登录密码到本机系统凭据库（之后仅需输 TOTP）
+node src/cli.js auth login [--force]  # 纯命令行交互输入 6 位 MFA 动态码登录并持久化（不触发弹窗；已有有效登录态时直接跳过，--force 强制重登）
+node src/cli.js auth status           # 查看认证模式与系统凭据库状态（不输出任何机密）
+node src/cli.js auth clear            # 清除系统凭据库中的保存密码与登录态，并注销当前 broker
+node src/cli.js status                # 查看 broker 与登录态剩余有效期
+node src/cli.js stop                  # 结束登录态（含持久化令牌）并停止 broker
+```
 
 ## 测试
 

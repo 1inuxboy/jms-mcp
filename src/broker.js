@@ -87,6 +87,7 @@ export async function startBroker(opts = {}) {
         };
       case 'list':
         await service.pool.syncAuthStatus();
+        if (!service.pool.hasValidSession()) await service.pool.restoreSession();
         return { ok: true, result: { ...service.list(), broker: { pid: process.pid, buildId: id } } };
       case 'exec':
         return { ok: true, result: await service.exec(msg.args ?? {}, msg.options ?? {}) };
