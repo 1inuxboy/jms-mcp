@@ -275,3 +275,63 @@ test('withFileLock：跨调用互斥串行执行，支持陈旧锁超时回收�
   assert.equal(reclaimed, 'acquired');
   assert.equal(readdirSync(join(dir, 'locks')).length, 0);
 });
+
+test('Windows DPAPI：非敏感标记免 PowerShell 轻量读写，密码与会话强制 DPAPI 且拒绝明文伪造', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'jms-dpapi-marker-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const KEY_FENCE = { ...KEY_PW, kind: 'session-fence' };
+
+  let psCalls = 0;
+  const exec = async (_file, args, opts = {}) => {
+    psCalls++;
+    const cmd = args.join(' ');
+    const entropy = String(opts?.env?.JMS_MCP_ENTROPY ?? '');
+    if (cmd.includes('::Protect(')) {
+      const fakeCipher = Buffer.from(`ENC:${entropy}:${opts.input}`, 'utf8').toString('base64');
+      return { ok: true, code: 0, stdout: fakeCipher, stderr: '' };
+    }
+    if (cmd.includes('::Unprotect(')) {
+      const decoded = Buffer.from(String(opts.input).trim(), 'base64').toString('utf8');
+      const prefix = `ENC:${entropy}:`;
+      if (!decoded.startsWith(prefix)) return { ok: false, code: 1, stdout: '', stderr: 'bad entropy' };
+      return { ok: true, code: 0, stdout: decoded.slice(prefix.length), stderr: '' };
+    }
+    throw new Error('unexpected command');
+  };
+
+  const store = createWindowsDpapiStore({ dir, exec });
+  const peer = createWindowsDpapiStore({ dir, exec });
+
+  // 1. password-attempt 与 session-fence 写入、排他 claim 与读取均 0 次调用 PowerShell
+  await store.set(KEY_FENCE, JSON.stringify({ revokeGen: 2, fenceId: 'f-1' }));
+  assert.equal(await store.get(KEY_FENCE), JSON.stringify({ revokeGen: 2, fenceId: 'f-1' }));
+  const claims = await Promise.all([store.claim(KEY_ATTEMPT, 'a1'), peer.claim(KEY_ATTEMPT, 'a2')]);
+  assert.deepEqual([...claims].sort(), [false, true]);
+  assert.equal(await store.get(KEY_ATTEMPT), claims[0] ? 'a1' : 'a2');
+  assert.equal(psCalls, 0);
+
+  // 2. 兼容磁盘上旧版 DPAPI 密文格式的标记文件
+  const fenceHash = secretSlot(KEY_FENCE).hash;
+  const legacyEnc = await exec(null, ['::Protect('], {
+    env: { JMS_MCP_ENTROPY: secretSlot(KEY_FENCE).entropy },
+    input: Buffer.from('{"revokeGen":1,"fenceId":"legacy"}', 'utf8').toString('base64'),
+  });
+  writeFileSync(join(dir, 'secrets', `${fenceHash}.dpapi`), legacyEnc.stdout + '\n');
+  psCalls = 0;
+  assert.equal(await store.get(KEY_FENCE), '{"revokeGen":1,"fenceId":"legacy"}');
+  assert.equal(psCalls, 1);
+
+  // 3. password 与 session 始终走 DPAPI，且绝不接受伪造的 plain:v1: 文件
+  psCalls = 0;
+  await store.set(KEY_PW, 'real-secret');
+  await store.set(KEY_SESS, '{"token":"t1"}');
+  assert.equal(psCalls, 2);
+  assert.equal(await store.get(KEY_PW), 'real-secret');
+  assert.equal(await store.get(KEY_SESS), '{"token":"t1"}');
+  assert.equal(psCalls, 4);
+
+  for (const k of [KEY_PW, KEY_SESS]) {
+    writeFileSync(join(dir, 'secrets', `${secretSlot(k).hash}.dpapi`), `plain:v1:${Buffer.from('forged', 'utf8').toString('base64')}\n`);
+    assert.equal(await store.get(k), null);
+  }
+});

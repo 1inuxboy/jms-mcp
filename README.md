@@ -66,7 +66,7 @@ jms-mcp/
 
 ```bash
 node src/cli.js auth save             # 弹窗保存 JumpServer 登录密码到本机系统凭据库（之后仅需输 TOTP）
-node src/cli.js auth login [--force]  # 纯命令行交互输入 6 位 MFA 动态码登录并持久化（不触发弹窗；已有有效登录态时直接跳过，--force 强制重登）
+node src/cli.js auth login [--force]  # 纯命令行交互输入 6 位 MFA 动态码登录并持久化（不触发弹窗；交互终端明文回显数字，重定向输出零回显；已有有效登录态时直接跳过，--force 强制重登）
 node src/cli.js auth status           # 查看认证模式与系统凭据库状态（不输出任何机密）
 node src/cli.js auth clear            # 清除系统凭据库中的保存密码与登录态，并注销当前 broker
 node src/cli.js status                # 查看 broker 与登录态剩余有效期

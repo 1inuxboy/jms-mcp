@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { authLogin } from '../src/auth-login.js';
 import { normalizeConfig } from '../src/config.js';
-import { createMemorySecretStore, parseFenceRecord } from '../src/secret-store.js';
+import { acquireSessionFenceState, createMemorySecretStore, createWindowsDpapiStore, parseFenceRecord, secretSlot } from '../src/secret-store.js';
 import { JmsService } from '../src/service.js';
 import { RAW, makePool } from './helpers.js';
 
@@ -334,84 +334,170 @@ test('auth login：网络/挑战步骤超时不会无限期卡住，网络报错
   assert.equal(await secretStore.has(PW_KEY), true);
 });
 
-test('P1-4：伪 TTY 与输出重定向下动态码零明文回显，支持退格与方向键过滤并恢复 raw mode', async () => {
+test('P1-4：交互 TTY 下明文回显动态码且支持退格擦除与整段粘贴；非 TTY 重定向输出零明文回显并恢复 raw mode', async () => {
   const secretStore = createMemorySecretStore();
   await secretStore.set(PW_KEY, 'pw-saved');
 
-  // 1. 伪 TTY 输入 + 重定向非 TTY 输出：退格、方向键转义、输入正确动态码
-  const input = new PassThrough();
-  input.isTTY = true;
-  const rawHistory = [];
-  let paused = false;
-  let resolveRaw1;
-  const rawEnabled1 = new Promise((r) => { resolveRaw1 = r; });
-  input.setRawMode = (flag) => {
-    rawHistory.push(Boolean(flag));
-    if (flag) resolveRaw1();
-  };
-  const origPause = input.pause.bind(input);
-  input.pause = () => { paused = true; return origPause(); };
+  // 1a. 交互 TTY（input.isTTY=true, output.isTTY=true）：明文回显输入数字、退格同步擦除（\b \b）、过滤方向键转义，且恢复 raw mode
+  {
+    const input = new PassThrough();
+    input.isTTY = true;
+    const rawHistory = [];
+    let paused = false;
+    let resolveRaw;
+    const rawEnabled = new Promise((r) => { resolveRaw = r; });
+    input.setRawMode = (flag) => {
+      rawHistory.push(Boolean(flag));
+      if (flag) resolveRaw();
+    };
+    const origPause = input.pause.bind(input);
+    input.pause = () => { paused = true; return origPause(); };
 
-  let out = '';
-  let err = '';
-  const output = { isTTY: false, write(chunk) { out += String(chunk); return true; } };
-  const errOutput = { isTTY: false, write(chunk) { err += String(chunk); return true; } };
+    let out = '';
+    let err = '';
+    const output = { isTTY: true, write(chunk) { out += String(chunk); return true; } };
+    const errOutput = { isTTY: true, write(chunk) { err += String(chunk); return true; } };
 
-  const { pool, config } = makePool({}, { secretStore });
-  const loginPromise = authLogin({
-    config,
-    secretStore,
-    pool,
-    probeBroker: async () => null,
-    input,
-    output,
-    errOutput,
-  });
+    const { pool, config } = makePool({}, { secretStore });
+    const loginPromise = authLogin({
+      config,
+      secretStore,
+      pool,
+      probeBroker: async () => null,
+      input,
+      output,
+      errOutput,
+    });
 
-  // 等待进入 prompter.ask 启用 raw mode 后分块输入带退格和方向键的动态码
-  await rawEnabled1;
-  for (const ch of ['1', '2', '9', '\b', '\x1b[A', '3', '4', '5', '9', '\x7f', '6', '\r', '\n']) {
-    input.write(ch);
+    await rawEnabled;
+    for (const ch of ['1', '2', '9', '\b', '\x1b[A', '3', '4', '5', '9', '\x7f', '6', '\r', '\n']) {
+      input.write(ch);
+    }
+    const res = await loginPromise;
+    assert.equal(res.status, 'authenticated');
+    assert.deepEqual(rawHistory, [true, false]);
+    assert.equal(rawHistory.at(-1), false);
+    assert.equal(paused, true);
+    assert.ok(out.includes('正在检查登录态并连接 JumpServer...'));
+    assert.ok(out.includes('129\b \b3459\b \b6\n'));
+    assert.ok(out.includes('正在验证动态码并保存登录态...'));
+    assert.equal(out.includes('\x1b[A'), false);
+    assert.equal(err, '');
+    pool.closeAll('清理', { clearPersisted: false });
   }
-  const res = await loginPromise;
-  assert.equal(res.status, 'authenticated');
-  assert.deepEqual(rawHistory, [true, false]);
-  assert.equal(rawHistory.at(-1), false);
-  assert.equal(paused, true);
-  assert.doesNotMatch(out + err, /123456|129|3459/);
-  pool.closeAll('清理', { clearPersisted: false });
 
-  // 2. 伪 TTY 下按 Ctrl+C 中止，也务必恢复 setRawMode(false) 且无明文回显
-  const input2 = new PassThrough();
-  input2.isTTY = true;
-  const raw2 = [];
-  let resolveRaw2;
-  const rawEnabled2 = new Promise((r) => { resolveRaw2 = r; });
-  input2.setRawMode = (flag) => {
-    raw2.push(Boolean(flag));
-    if (flag) resolveRaw2();
-  };
-  let out2 = '';
-  let err2 = '';
-  const { pool: pool2, config: cfg2 } = makePool({}, { secretStore });
-  const p2 = authLogin({
-    config: cfg2,
-    secretStore,
-    pool: pool2,
-    probeBroker: async () => null,
-    input: input2,
-    output: { isTTY: false, write(c) { out2 += String(c); return true; } },
-    errOutput: { isTTY: false, write(c) { err2 += String(c); return true; } },
-    force: true,
-  });
-  await rawEnabled2;
-  input2.write('123');
-  input2.write('\x03');
-  const r2 = await p2;
-  assert.equal(r2.status, 'cancelled');
-  assert.deepEqual(raw2, [true, false]);
-  assert.doesNotMatch(out2 + err2, /123/);
-  pool2.closeAll('清理', { clearPersisted: false });
+  // 1b. 交互 TTY 下空缓冲退格不误输出擦除序列，且整段粘贴 6 位数字完整明文回显
+  {
+    const inputPaste = new PassThrough();
+    inputPaste.isTTY = true;
+    let resolveRawPaste;
+    const rawEnabledPaste = new Promise((r) => { resolveRawPaste = r; });
+    inputPaste.setRawMode = (flag) => {
+      if (flag) resolveRawPaste();
+    };
+    let outPaste = '';
+    const { pool, config } = makePool({}, { secretStore });
+    const pPaste = authLogin({
+      config,
+      secretStore,
+      pool,
+      probeBroker: async () => null,
+      input: inputPaste,
+      output: { isTTY: true, write(chunk) { outPaste += String(chunk); return true; } },
+      errOutput: { isTTY: true, write() { return true; } },
+      force: true,
+    });
+    await rawEnabledPaste;
+    inputPaste.write('\b\x7f');
+    inputPaste.write('123456\r');
+    const resPaste = await pPaste;
+    assert.equal(resPaste.status, 'authenticated');
+    assert.ok(outPaste.includes('请输入 6 位 MFA 动态码（直接回车取消）: 123456\n'));
+    assert.equal(outPaste.includes('\b \b'), false);
+    pool.closeAll('清理', { clearPersisted: false });
+  }
+
+  // 2a. 伪 TTY 输入 + 重定向非 TTY 输出（output.isTTY=false）：绝不向 stdout/stderr 回显动态码原文与退格擦除序列
+  {
+    const input = new PassThrough();
+    input.isTTY = true;
+    const rawHistory = [];
+    let paused = false;
+    let resolveRaw1;
+    const rawEnabled1 = new Promise((r) => { resolveRaw1 = r; });
+    input.setRawMode = (flag) => {
+      rawHistory.push(Boolean(flag));
+      if (flag) resolveRaw1();
+    };
+    const origPause = input.pause.bind(input);
+    input.pause = () => { paused = true; return origPause(); };
+
+    let out = '';
+    let err = '';
+    const output = { isTTY: false, write(chunk) { out += String(chunk); return true; } };
+    const errOutput = { isTTY: false, write(chunk) { err += String(chunk); return true; } };
+
+    const { pool, config } = makePool({}, { secretStore });
+    const loginPromise = authLogin({
+      config,
+      secretStore,
+      pool,
+      probeBroker: async () => null,
+      input,
+      output,
+      errOutput,
+      force: true,
+    });
+
+    await rawEnabled1;
+    for (const ch of ['1', '2', '9', '\b', '\x1b[A', '3', '4', '5', '9', '\x7f', '6', '\r', '\n']) {
+      input.write(ch);
+    }
+    const res = await loginPromise;
+    assert.equal(res.status, 'authenticated');
+    assert.deepEqual(rawHistory, [true, false]);
+    assert.equal(rawHistory.at(-1), false);
+    assert.equal(paused, true);
+    assert.doesNotMatch(out + err, /123456|129|3459/);
+    assert.equal(out.includes('\b \b'), false);
+    assert.equal(out.includes('正在检查登录态并连接 JumpServer...'), false);
+    assert.equal(out.includes('正在验证动态码并保存登录态...'), false);
+    pool.closeAll('清理', { clearPersisted: false });
+  }
+
+  // 2b. 伪 TTY 输入 + 非 TTY 输出下按 Ctrl+C 中止，也务必恢复 setRawMode(false) 且无明文回显
+  {
+    const input2 = new PassThrough();
+    input2.isTTY = true;
+    const raw2 = [];
+    let resolveRaw2;
+    const rawEnabled2 = new Promise((r) => { resolveRaw2 = r; });
+    input2.setRawMode = (flag) => {
+      raw2.push(Boolean(flag));
+      if (flag) resolveRaw2();
+    };
+    let out2 = '';
+    let err2 = '';
+    const { pool: pool2, config: cfg2 } = makePool({}, { secretStore });
+    const p2 = authLogin({
+      config: cfg2,
+      secretStore,
+      pool: pool2,
+      probeBroker: async () => null,
+      input: input2,
+      output: { isTTY: false, write(c) { out2 += String(c); return true; } },
+      errOutput: { isTTY: false, write(c) { err2 += String(c); return true; } },
+      force: true,
+    });
+    await rawEnabled2;
+    input2.write('123');
+    input2.write('\x03');
+    const r2 = await p2;
+    assert.equal(r2.status, 'cancelled');
+    assert.deepEqual(raw2, [true, false]);
+    assert.doesNotMatch(out2 + err2, /123/);
+    pool2.closeAll('清理', { clearPersisted: false });
+  }
 });
 
 test('P2-1：--force 提交或写盘期间按 Ctrl+C 中止，绝不覆盖或破坏原有持久化会话', async () => {
@@ -858,4 +944,257 @@ test('P2-2（R2）：等待输入期间收到进程 SIGINT 立即退出并彻底
   assert.equal(input.listenerCount('end'), 0);
   assert.equal(input.listenerCount('close'), 0);
   pool.closeAll('清理', { clearPersisted: false });
+});
+
+test('auth login：交互 TTY 下立即输出进度提示，非 TTY 下不输出 TTY 进度文案', async () => {
+  const secretStore = createMemorySecretStore();
+  await secretStore.set(PW_KEY, 'pw-saved');
+  let now = 5_000_000;
+
+  // 1. 交互 TTY 下已有有效持久化登录态：立即输出检查进度后短路
+  const seed = makePool({}, { secretStore, now: () => now });
+  await seed.pool.ensureLogin();
+  seed.pool.closeAll('清理', { clearPersisted: false });
+
+  let ttyOut1 = '';
+  const env1 = makePool({}, { secretStore, now: () => now + 10_000 });
+  const r1 = await authLogin({
+    config: env1.config,
+    secretStore,
+    api: env1.api,
+    probeBroker: async () => null,
+    input: makeIo().input,
+    output: { isTTY: true, write(c) { ttyOut1 += String(c); return true; } },
+    errOutput: { isTTY: true, write() { return true; } },
+    now: () => now + 10_000,
+  });
+  assert.equal(r1.status, 'already_authenticated');
+  assert.equal(r1.source, 'secret_store');
+  assert.equal(env1.api.logins, 0);
+  assert.ok(ttyOut1.startsWith('正在检查登录态并连接 JumpServer...\n'));
+  assert.match(ttyOut1, /无需重新登录/);
+
+  // 2. 交互 TTY 下命中运行中 broker：同样先输出检查进度再短路
+  let ttyOut2 = '';
+  const env2 = makePool({}, { secretStore: createMemorySecretStore(), now: () => now + 20_000 });
+  const r2 = await authLogin({
+    config: env2.config,
+    secretStore: createMemorySecretStore(),
+    api: env2.api,
+    probeBroker: async () => ({ expiresAt: new Date(now + 3600_000).toISOString(), remainingMinutes: 60 }),
+    input: makeIo().input,
+    output: { isTTY: true, write(c) { ttyOut2 += String(c); return true; } },
+    errOutput: { isTTY: true, write() { return true; } },
+    now: () => now + 20_000,
+  });
+  assert.equal(r2.status, 'already_authenticated');
+  assert.equal(r2.source, 'broker');
+  assert.ok(ttyOut2.startsWith('正在检查登录态并连接 JumpServer...\n'));
+  assert.match(ttyOut2, /运行中的 broker/);
+
+  // 3. 交互 TTY 下 --force：输出发起验证与提交保存进度
+  let ttyOut3 = '';
+  const input3 = new PassThrough();
+  input3.isTTY = true;
+  let resolveRaw3;
+  const raw3 = new Promise((r) => { resolveRaw3 = r; });
+  input3.setRawMode = (flag) => { if (flag) resolveRaw3(); };
+  const env3 = makePool({}, { secretStore, now: () => now + 30_000 });
+  const p3 = authLogin({
+    config: env3.config,
+    secretStore,
+    pool: env3.pool,
+    probeBroker: async () => null,
+    input: input3,
+    output: { isTTY: true, write(c) { ttyOut3 += String(c); return true; } },
+    errOutput: { isTTY: true, write() { return true; } },
+    force: true,
+    now: () => now + 30_000,
+  });
+  await raw3;
+  input3.write('123456\r');
+  const r3 = await p3;
+  assert.equal(r3.status, 'authenticated');
+  assert.match(ttyOut3, /正在连接 JumpServer 并发起 MFA 验证\.\.\./);
+  assert.match(ttyOut3, /已发起 OTP 挑战/);
+  assert.match(ttyOut3, /正在验证动态码并保存登录态\.\.\./);
+  assert.match(ttyOut3, /登录成功，已加密持久化/);
+  env3.pool.closeAll('清理', { clearPersisted: false });
+
+  // 4. 非 TTY 输出（output.isTTY=false）：不输出 TTY 进度文案
+  const ioNonTty = makeIo(['123456'], { end: false });
+  const env4 = makePool({}, { secretStore, now: () => now + 40_000 });
+  const r4 = await authLogin({
+    config: env4.config,
+    secretStore,
+    pool: env4.pool,
+    probeBroker: async () => null,
+    input: ioNonTty.input,
+    output: ioNonTty.output,
+    errOutput: ioNonTty.errOutput,
+    force: true,
+    now: () => now + 40_000,
+  });
+  assert.equal(r4.status, 'authenticated');
+  assert.doesNotMatch(ioNonTty.stdout() + ioNonTty.stderr(), /正在检查登录态|正在连接 JumpServer|正在验证动态码/);
+  env4.pool.closeAll('清理', { clearPersisted: false });
+});
+
+test('auth login 启动优化：消除重复 restoreSession 与双次解密，Windows DPAPI 显著减少 PowerShell 启动次数', async (t) => {
+  // 1. 内存凭据库统计 secretStore.get 调用次数：确认无重复 restoreSession 与双次读取 session
+  {
+    const secretStore = createMemorySecretStore();
+    await secretStore.set(PW_KEY, 'pw-saved');
+    let now = 6_000_000;
+
+    // 1a. 冷启动登录（无已有 session）：发起挑战前 session 读取 0 次、password 读取仅 1 次
+    const getCountsCold = new Map();
+    const origGet = secretStore.get.bind(secretStore);
+    secretStore.get = async (key) => {
+      getCountsCold.set(key.kind, (getCountsCold.get(key.kind) ?? 0) + 1);
+      return origGet(key);
+    };
+    const coldEnv = makePool({}, { secretStore, now: () => now });
+    let countsBeforeOtp = null;
+    const origStart = coldEnv.api.startMfaLogin.bind(coldEnv.api);
+    coldEnv.api.startMfaLogin = async (...args) => {
+      const r = await origStart(...args);
+      countsBeforeOtp = Object.fromEntries(getCountsCold);
+      return r;
+    };
+    const coldIo = makeIo(['123456'], { end: false });
+    const coldRes = await authLogin({
+      config: coldEnv.config,
+      secretStore,
+      pool: coldEnv.pool,
+      probeBroker: async () => null,
+      input: coldIo.input,
+      output: coldIo.output,
+      errOutput: coldIo.errOutput,
+      now: () => now,
+    });
+    assert.equal(coldRes.status, 'authenticated');
+    assert.equal(countsBeforeOtp.session ?? 0, 0);
+    assert.equal(countsBeforeOtp.password, 1);
+    coldEnv.pool.closeAll('清理', { clearPersisted: false });
+
+    // 1b. 已有有效持久化登录态短路：session 仅解密读取 1 次（非 2/3 次）
+    const getCountsWarm = new Map();
+    secretStore.get = async (key) => {
+      getCountsWarm.set(key.kind, (getCountsWarm.get(key.kind) ?? 0) + 1);
+      return origGet(key);
+    };
+    const warmEnv = makePool({}, { secretStore, now: () => now + 10_000 });
+    const warmIo = makeIo();
+    const warmRes = await authLogin({
+      config: warmEnv.config,
+      secretStore,
+      api: warmEnv.api,
+      probeBroker: async () => null,
+      input: warmIo.input,
+      output: warmIo.output,
+      errOutput: warmIo.errOutput,
+      now: () => now + 10_000,
+    });
+    assert.equal(warmRes.status, 'already_authenticated');
+    assert.equal(getCountsWarm.get('session'), 1);
+    assert.equal(getCountsWarm.get('session-fence'), 1);
+    assert.equal(getCountsWarm.get('password') ?? 0, 0);
+  }
+
+  // 2. Windows DPAPI 后端统计模拟 PowerShell 调用次数
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'jms-dpapi-perf-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    let psCalls = 0;
+    const exec = async (_file, args, opts = {}) => {
+      psCalls++;
+      const script = String(args[args.length - 1] ?? '');
+      const entropy = String(opts?.env?.JMS_MCP_ENTROPY ?? '');
+      const input = String(opts?.input ?? '');
+      if (script.includes('ProtectedData]::Protect')) {
+        const cipher = Buffer.from(`MOCK_DPAPI:${entropy}:${input}`, 'utf8').toString('base64');
+        return { ok: true, code: 0, stdout: cipher, stderr: '' };
+      }
+      if (script.includes('ProtectedData]::Unprotect')) {
+        const decoded = Buffer.from(input.trim(), 'base64').toString('utf8');
+        const prefix = `MOCK_DPAPI:${entropy}:`;
+        if (!decoded.startsWith(prefix)) return { ok: false, code: 1, stdout: '', stderr: 'bad entropy' };
+        return { ok: true, code: 0, stdout: decoded.slice(prefix.length), stderr: '' };
+      }
+      throw new Error(`unexpected script: ${script}`);
+    };
+    const dpapiStore = createWindowsDpapiStore({ dir, exec });
+    await dpapiStore.set(PW_KEY, 'pw-saved');
+
+    // 2a. 冷启动：发起挑战前仅 1 次 PS（解 password），提交登录后总计 2 次 PS（+ 加密 session）
+    let now = 7_000_000;
+    psCalls = 0;
+    const envCold = makePool({}, { secretStore: dpapiStore, now: () => now });
+    let psBeforeOtp = null;
+    const origStart = envCold.api.startMfaLogin.bind(envCold.api);
+    envCold.api.startMfaLogin = async (...args) => {
+      const r = await origStart(...args);
+      psBeforeOtp = psCalls;
+      return r;
+    };
+    const ioCold = makeIo(['123456'], { end: false });
+    const rCold = await authLogin({
+      config: envCold.config,
+      secretStore: dpapiStore,
+      pool: envCold.pool,
+      probeBroker: async () => null,
+      input: ioCold.input,
+      output: ioCold.output,
+      errOutput: ioCold.errOutput,
+      now: () => now,
+    });
+    assert.equal(rCold.status, 'authenticated');
+    assert.equal(psBeforeOtp, 1);
+    assert.equal(psCalls, 2);
+    envCold.pool.closeAll('清理', { clearPersisted: false });
+
+    // 2b. 已有有效登录态短路：仅 1 次 PS（解 session）
+    psCalls = 0;
+    const envWarm = makePool({}, { secretStore: dpapiStore, now: () => now + 10_000 });
+    const rWarm = await authLogin({
+      config: envWarm.config,
+      secretStore: dpapiStore,
+      api: envWarm.api,
+      probeBroker: async () => null,
+      input: makeIo().input,
+      output: makeIo().output,
+      errOutput: makeIo().errOutput,
+      now: () => now + 10_000,
+    });
+    assert.equal(rWarm.status, 'already_authenticated');
+    assert.equal(psCalls, 1);
+
+    // 2c. 已有会话已过期：清理旧会话 + 发起挑战前仅 2 次 PS（解旧 session + 解 password），完成后 3 次 PS
+    psCalls = 0;
+    const expiredNow = now + envWarm.config.ttlMs + 10_000;
+    const envExp = makePool({}, { secretStore: dpapiStore, now: () => expiredNow });
+    let psBeforeOtpExp = null;
+    const origStartExp = envExp.api.startMfaLogin.bind(envExp.api);
+    envExp.api.startMfaLogin = async (...args) => {
+      const r = await origStartExp(...args);
+      psBeforeOtpExp = psCalls;
+      return r;
+    };
+    const ioExp = makeIo(['123456'], { end: false });
+    const rExp = await authLogin({
+      config: envExp.config,
+      secretStore: dpapiStore,
+      pool: envExp.pool,
+      probeBroker: async () => null,
+      input: ioExp.input,
+      output: ioExp.output,
+      errOutput: ioExp.errOutput,
+      now: () => expiredNow,
+    });
+    assert.equal(rExp.status, 'authenticated');
+    assert.equal(psBeforeOtpExp, 2);
+    assert.equal(psCalls, 3);
+    envExp.pool.closeAll('清理', { clearPersisted: false });
+  }
 });

@@ -1,4 +1,4 @@
-// 纯命令行交互登录（auth login）：单进程闭环完成 challenge 发起、无回显录入 6 位 MFA 动态码并持久化登录态，
+// 纯命令行交互登录（auth login）：单进程闭环完成 challenge 发起、交互 TTY 明文回显（非 TTY 重定向零回显）录入 6 位 MFA 动态码并持久化登录态，
 // 绝不触发 GUI 弹窗（pinentry-w32 / osascript），并在已有未过期登录态时直接短路返回。
 import { StringDecoder } from 'node:string_decoder';
 import { authIdentityOf } from './config.js';
@@ -37,6 +37,7 @@ function createPrompter(input, output, { onInterrupt } = {}) {
   const canSetRaw = typeof input?.setRawMode === 'function';
   const isTty = Boolean(input?.isTTY);
   const interactive = isTty || canSetRaw;
+  const echoToTty = Boolean(output?.isTTY);
   const decoder = new StringDecoder('utf8');
   const lineQueue = [];
   let lineBuf = [];
@@ -172,11 +173,15 @@ function createPrompter(input, output, { onInterrupt } = {}) {
         continue;
       }
       if (ch === '\x7f' || ch === '\b') {
-        if (lineBuf.length > 0) lineBuf.pop();
+        if (lineBuf.length > 0) {
+          lineBuf.pop();
+          if (rawActive && echoToTty) output.write('\b \b');
+        }
         continue;
       }
       if (ch >= ' ') {
         lineBuf.push(ch);
+        if (rawActive && echoToTty) output.write(ch);
       }
     }
   };
@@ -368,12 +373,21 @@ export async function authLogin({
     notify: async () => {},
   });
 
+  const isTtyOutput = Boolean(output?.isTTY);
+  let checkedPersisted = false;
+
   try {
     if (!force) {
+      if (isTtyOutput) output.write('正在检查登录态并连接 JumpServer...\n');
       if (secretStore?.available && config.auth?.persistSession) {
-        await withTimeout(sessionPool.init(), stepTimeoutMs, '读取系统凭据库登录态');
-        if (!sessionPool.hasValidSession()) {
-          await withTimeout(sessionPool.restoreSession(), stepTimeoutMs, '读取系统凭据库登录态');
+        checkedPersisted = true;
+        if (typeof sessionPool.ensureSessionLoaded === 'function') {
+          await withTimeout(sessionPool.ensureSessionLoaded(), stepTimeoutMs, '读取系统凭据库登录态');
+        } else {
+          await withTimeout(sessionPool.init(), stepTimeoutMs, '读取系统凭据库登录态');
+          if (!sessionPool.hasValidSession()) {
+            await withTimeout(sessionPool.restoreSession(), stepTimeoutMs, '读取系统凭据库登录态');
+          }
         }
         if (sessionPool.hasValidSession()) {
           const s = sessionPool.status()[0];
@@ -426,6 +440,8 @@ export async function authLogin({
       throw new Error('当前配置 auth.persistSession=false，auth login 登录后无法持久化保存供其他会话复用。请在配置中开启 auth.persistSession=true（默认开启）后重试。');
     }
 
+    if (isTtyOutput && force) output.write('正在连接 JumpServer 并发起 MFA 验证...\n');
+
     const hasPw = await withTimeout(secretStore.has(pwKey), stepTimeoutMs, '检查系统凭据库密码');
     if (!hasPw) throw missingPasswordError(config.user, host, false);
 
@@ -433,7 +449,7 @@ export async function authLogin({
     if (blocked) throw missingPasswordError(config.user, host, true);
 
     const ch = await withTimeout(
-      sessionPool.beginOtpChallenge({ source: 'cli' }, { force }),
+      sessionPool.beginOtpChallenge({ source: 'cli' }, { force, skipRestore: checkedPersisted }),
       stepTimeoutMs,
       '发起 OTP 挑战',
     );
@@ -543,6 +559,7 @@ export async function authLogin({
         let res;
         let completed = false;
         let commitSnapshot = null;
+        if (isTtyOutput) output.write('正在验证动态码并保存登录态...\n');
         const submitPromise = sessionPool.completeOtpChallenge({
           challengeId: ch.challengeId,
           code,

@@ -11,6 +11,9 @@ import { runtimeDir as defaultRuntimeDir } from './ipc.js';
 
 const CMD_TIMEOUT_MS = 15_000;
 const ENCODED_PREFIX = 'v1:';
+// 非敏感防重放标记与撤销围栏（仅含随机 UUID 与单调整数代次，不含密码或令牌）
+const NON_SECRET_KINDS = new Set(['password-attempt', 'session-fence']);
+const PLAIN_MARKER_PREFIX = 'plain:v1:';
 // security -i 使用 4096 字节的缓冲区。给结尾的 NUL 留一个字节。
 const KEYCHAIN_MAX_LINE_BYTES = 4095;
 const DEFAULT_LOCK_STALE_MS = 30_000;
@@ -457,14 +460,20 @@ export function createWindowsDpapiStore({ dir = defaultRuntimeDir(), exec = defa
     mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
     const { entropy } = secretSlot(key);
     const b64 = Buffer.from(String(value), 'utf8').toString('base64');
-    const r = await runPs(PS_PROTECT, b64, entropy);
-    if (!r.ok || !r.stdout.trim()) throw new Error('写入 Windows DPAPI 凭据失败');
+    let diskContent;
+    if (NON_SECRET_KINDS.has(key.kind)) {
+      diskContent = PLAIN_MARKER_PREFIX + b64;
+    } else {
+      const r = await runPs(PS_PROTECT, b64, entropy);
+      if (!r.ok || !r.stdout.trim()) throw new Error('写入 Windows DPAPI 凭据失败');
+      diskContent = r.stdout.trim();
+    }
     const fp = fileOf(key);
     const tmp = fp + '.tmp.' + randomUUID();
     const fd = openSync(tmp, 'wx', 0o600);
     try {
       try {
-        writeFileSync(fd, r.stdout.trim() + '\n');
+        writeFileSync(fd, diskContent + '\n');
       } finally {
         closeSync(fd);
       }
@@ -538,6 +547,11 @@ export function createWindowsDpapiStore({ dir = defaultRuntimeDir(), exec = defa
         return null;
       }
       if (!blob) return null;
+      if (NON_SECRET_KINDS.has(key.kind) && blob.startsWith(PLAIN_MARKER_PREFIX)) {
+        const b64 = blob.slice(PLAIN_MARKER_PREFIX.length);
+        if (!/^[A-Za-z0-9+/=]*$/.test(b64)) return null;
+        return Buffer.from(b64, 'base64').toString('utf8');
+      }
       const { entropy } = secretSlot(key);
       const r = await runPs(PS_UNPROTECT, blob, entropy);
       if (!r.ok) {

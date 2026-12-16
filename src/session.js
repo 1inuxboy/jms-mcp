@@ -322,6 +322,7 @@ export function execOnce(client, command, timeoutMs, killGraceMs = KILL_GRACE_MS
 
 export class SessionPool {
   #initPromise = null;
+  #initSettled = false;
   #restorePromise = null;
   #storeQueue = Promise.resolve();
   #pendingChallenge = null;
@@ -663,12 +664,24 @@ export class SessionPool {
         if (this.#usePersistSession() && this.#activeLogouts === 0 && epoch === this.logoutEpoch) {
           await this.restoreSession();
         }
+        this.#initSettled = true;
       })().catch((error) => {
         this.#initPromise = null;
+        this.#initSettled = false;
         throw error;
       });
     }
     return this.#initPromise;
+  }
+
+  /** 确保完成初始化并在尚无内存登录态时最多执行一次持久化恢复（避免刚 init 完立即重复恢复）。 */
+  async ensureSessionLoaded() {
+    const alreadyInitialized = this.#initSettled;
+    if (this.secretStore?.available) await this.init();
+    if (alreadyInitialized && !this.hasValidSession()) {
+      await this.restoreSession();
+    }
+    return this.hasValidSession();
   }
 
   /** 从系统凭据库恢复未过期登录态（按 baseUrl 与 user 严格匹配）。并发调用共用同一次读取，并与注销串行化。 */
@@ -690,23 +703,68 @@ export class SessionPool {
     // 先等待在途存储写入/注销完成，避免读出待删除的旧态
     await this.#withStore(() => {});
     if (!this.#usePersistSession() || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch || this.hasValidSession()) return false;
-    const raw = await this.secretStore.get(this.#secretKey('session')).catch(() => null);
-    if (!raw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+    const sessKey = this.#secretKey('session');
+    const hasRawCheck = typeof this.secretStore.readRawBlob === 'function'
+      && typeof this.secretStore.delIfRawMatches === 'function';
+    let initialRawBlob;
+    if (hasRawCheck) {
+      initialRawBlob = this.secretStore.readRawBlob(sessKey);
+      if (!initialRawBlob) return false;
+    } else if (this.secretStore.backend !== 'macos-keychain') {
+      const exists = await this.secretStore.has(sessKey).catch(() => false);
+      if (!exists) return false;
+    }
+    if (this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch || this.hasValidSession()) return false;
+    const initialRaw = await this.secretStore.get(sessKey).catch(() => null);
+    if (!initialRaw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
     return this.#withSessionLock(async () => {
       if (!this.#usePersistSession() || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
       if (this.hasValidSession()) return true;
-      const sessKey = this.#secretKey('session');
-      const latestRaw = await this.secretStore.get(sessKey).catch(() => null);
-      if (!latestRaw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+
+      let latestRaw = initialRaw;
+      let latestRawBlob = initialRawBlob;
+      let preReadFenceState = null;
+
+      if (hasRawCheck) {
+        latestRawBlob = this.secretStore.readRawBlob(sessKey);
+        if (!latestRawBlob) return false;
+        if (latestRawBlob !== initialRawBlob) {
+          latestRaw = await this.secretStore.get(sessKey).catch(() => null);
+          if (!latestRaw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+        }
+      } else {
+        const stillExists = await this.secretStore.has(sessKey).catch(() => false);
+        if (!stillExists) return false;
+        const initialParsed = parsePersistedSession(initialRaw, {
+          user: this.config.user,
+          baseUrl: this.config.jumpserver.baseUrl,
+        });
+        preReadFenceState = await getCurrentFenceStateUnlocked(this.secretStore, sessKey);
+        if (this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+        if ((preReadFenceState.meta.sessionVersion || 0) > (initialParsed?.sessionVersion || 0)) {
+          latestRaw = await this.secretStore.get(sessKey).catch(() => null);
+          if (!latestRaw || this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
+          preReadFenceState = null;
+        }
+      }
+
+      const deleteIfUnchanged = async () => {
+        if (hasRawCheck && latestRawBlob) {
+          await this.secretStore.delIfRawMatches(sessKey, latestRawBlob).catch(() => false);
+        } else {
+          await this.#deletePersistedSessionIfRawMatchesUnlocked(latestRaw);
+        }
+      };
+
       const parsed = parsePersistedSession(latestRaw, {
         user: this.config.user,
         baseUrl: this.config.jumpserver.baseUrl,
       });
       if (!parsed) {
-        await this.#deletePersistedSessionIfRawMatchesUnlocked(latestRaw);
+        await deleteIfUnchanged();
         return false;
       }
-      const { fence: curFence, meta } = await getCurrentFenceStateUnlocked(this.secretStore, sessKey);
+      const { fence: curFence, meta } = preReadFenceState ?? await getCurrentFenceStateUnlocked(this.secretStore, sessKey);
       if (this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
       if (
         !curFence
@@ -714,14 +772,14 @@ export class SessionPool {
         || curFence.revokeGen !== parsed.revokeGen
         || (meta.revokeGen || 0) > parsed.revokeGen
       ) {
-        await this.#deletePersistedSessionIfRawMatchesUnlocked(latestRaw);
+        await deleteIfUnchanged();
         return false;
       }
       const now = this.now();
       const readyAt = Number.isFinite(parsed.readyAt) ? parsed.readyAt : now;
       const expiresAt = Math.min(parsed.expiresAt, readyAt + this.config.ttlMs);
       if (now >= expiresAt) {
-        if (now >= parsed.expiresAt) await this.#deletePersistedSessionIfRawMatchesUnlocked(latestRaw);
+        if (now >= parsed.expiresAt) await deleteIfUnchanged();
         return false;
       }
       if (this.#activeLogouts > 0 || epoch !== this.logoutEpoch || revokeEpoch !== this.#revokeEpoch) return false;
@@ -743,9 +801,10 @@ export class SessionPool {
   /** 取有效登录态；没有或已过期则弹窗登录（已存密码时仅弹 OTP，否则密码 + OTP）。并发调用共用同一次登录。 */
   async ensureLogin(context = null) {
     const epoch = this.logoutEpoch;
+    const alreadyInitialized = this.#initSettled;
     if (this.secretStore?.available) await this.init();
     this.#assertEpoch(epoch);
-    if (!this.hasValidSession()) {
+    if (alreadyInitialized && !this.hasValidSession()) {
       await this.restoreSession();
       this.#assertEpoch(epoch);
     }
@@ -889,14 +948,15 @@ export class SessionPool {
    * 发起两阶段 OTP 挑战（供 MCP Elicitation 填空卡片或手机端聊天回复使用）。
    * 仅使用本机凭据库已托管的密码，绝不通过聊天或表单索要密码。
    */
-  async beginOtpChallenge(context = null, { force = false } = {}) {
+  async beginOtpChallenge(context = null, { force = false, skipRestore = false } = {}) {
     const epoch = this.logoutEpoch;
+    const alreadyInitialized = this.#initSettled;
     if (this.secretStore?.available) {
       if (force) await this.syncAuthStatus();
-      else await this.init();
+      else if (!skipRestore || !alreadyInitialized) await this.init();
     }
     this.#assertEpoch(epoch);
-    if (!force && !this.hasValidSession()) {
+    if (!force && !skipRestore && alreadyInitialized && !this.hasValidSession()) {
       await this.restoreSession();
       this.#assertEpoch(epoch);
     }
@@ -1198,10 +1258,11 @@ export class SessionPool {
       assertPreDispatch(preOpts);
       let login;
       if (otpMode === 'challenge') {
+        const alreadyInitialized = this.#initSettled;
         if (this.secretStore?.available) await racePreDispatch(this.init(), preOpts);
         this.#assertEpoch(epoch);
         assertPreDispatch(preOpts);
-        if (!this.hasValidSession()) {
+        if (alreadyInitialized && !this.hasValidSession()) {
           await racePreDispatch(this.restoreSession(), preOpts);
           this.#assertEpoch(epoch);
           assertPreDispatch(preOpts);

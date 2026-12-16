@@ -140,13 +140,22 @@ export class JmsService {
     try {
       assertNotAborted(signal, deadlineAt);
       if (otpMode === 'challenge') {
-        if (this.pool.secretStore?.available) await racePreDispatch(this.pool.init(), { signal, deadlineAt });
-        assertNotAborted(signal, deadlineAt);
-        if (!this.pool.hasValidSession()) await racePreDispatch(this.pool.restoreSession(), { signal, deadlineAt });
+        if (this.pool.secretStore?.available) {
+          if (typeof this.pool.ensureSessionLoaded === 'function') {
+            await racePreDispatch(this.pool.ensureSessionLoaded(), { signal, deadlineAt });
+          } else {
+            await racePreDispatch(this.pool.init(), { signal, deadlineAt });
+            assertNotAborted(signal, deadlineAt);
+            if (!this.pool.hasValidSession()) await racePreDispatch(this.pool.restoreSession(), { signal, deadlineAt });
+          }
+        }
         assertNotAborted(signal, deadlineAt);
         if (!this.pool.hasValidSession()) {
           const trigger = { asset: asset.name, account: acc, privileged: asset.privilegedAccounts.includes(acc) };
-          const ch = await racePreDispatch(this.pool.beginOtpChallenge(trigger), { signal, deadlineAt });
+          const ch = await racePreDispatch(
+            this.pool.beginOtpChallenge(trigger, { skipRestore: Boolean(this.pool.secretStore?.available) }),
+            { signal, deadlineAt },
+          );
           if (ch.status === 'otp_required') {
             return {
               status: 'otp_required',
