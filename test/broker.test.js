@@ -55,6 +55,7 @@ test('broker：多个会话共用一次登录（密码和 OTP 各一次），log
   assert.equal(api.logins, 1);
   const listed = await request('list', {}, { dir });
   assert.equal(listed.activeSessions.length, 1);
+  assert.equal((await request('hello', {}, { dir })).sessionExpiresAt, listed.activeSessions[0].expiresAt);
   assert.deepEqual(await request('logout', {}, { dir }), { closed: 1 });
   assert.equal((await request('list', {}, { dir })).activeSessions.length, 0);
 });

@@ -106,6 +106,26 @@ tool_timeout_sec = 1500
 3. 返回的 `stdout` 是目标主机名，`sessionExpiresAt` 约在 24 小时之后，说明登录成功。
 4. 再换一个资产或账号执行命令，**不应再弹窗**。
 
+## 管道登录
+
+在仓库目录运行，使用与 MCP 相同的系统用户、配置及运行目录。冷登录需启用 `auth.mode="keychain-totp"` 和 `auth.persistSession=true`，并已通过 `node src/cli.js auth save` 保存密码。首次保存会弹窗，以下登录命令不调用弹窗或交互提示。
+
+`$otp` 代表可信本地来源已提供的当次六位**字符串**，保留前导零。使用未导出的临时变量，关闭命令跟踪和录屏记录。不要把实际值写入命令历史、参数、环境变量、脚本、配置或聊天，使用后清除变量。无需提供验证器种子。
+
+Git Bash
+
+```bash
+printf '%s\n' "$otp" | node src/cli.js auth login --otp-stdin
+```
+
+PowerShell
+
+```powershell
+$otp | node src/cli.js auth login --otp-stdin
+```
+
+已有有效 broker 或持久化会话时，CLI 不读 stdin、不提交动态码，但 shell 仍会运行管道左侧。追加 `--force` 可强制重登。需要登录时只取第一行，接受 LF、CRLF 或直接 EOF，等待输入最多 25 秒。空输入、格式错误、认证或保存失败均非零退出，不重试。成功后 MCP 可直接复用加密会话。实际用时包括进程启动、系统凭据库操作和必要的网络往返。
+
 ## 常用命令
 
 ```bash

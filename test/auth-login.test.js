@@ -1198,3 +1198,72 @@ test('auth login 启动优化：消除重复 restoreSession 与双次解密，Wi
     envExp.pool.closeAll('清理', { clearPersisted: false });
   }
 });
+
+test('--otp-stdin：缺失、畸形、TTY 和超时在发起挑战前中止，清理输入监听', async () => {
+  const secretStore = createMemorySecretStore();
+  await secretStore.set(PW_KEY, 'pw-saved');
+  const { config, pool, api } = makePool({}, { secretStore });
+  for (const [line, expected] of [
+    ['', /缺少/], ['12345', /格式/], [' 123456', /格式/], ['12\b3456', /格式/],
+    ['1234567', /格式/], ['123456\r', /格式/], [null, /超时/], ['TTY', /拒绝从终端/],
+  ]) {
+    const io = makeIo([], { end: false });
+    if (line === 'TTY') io.input.isTTY = true;
+    else if (line !== null) io.input.end(line);
+    await assert.rejects(authLogin({
+      config, pool, secretStore, ...io, otpStdin: true, probeBroker: async () => null, stepTimeoutMs: 50,
+    }), expected);
+    for (const event of ['data', 'end', 'close', 'error']) assert.equal(io.input.listenerCount(event), 0);
+    assert.equal(io.stdout() + io.stderr(), '');
+  }
+  assert.equal(api.logins, 0);
+  assert.equal(pool.challenges.size, 0);
+  assert.equal(await secretStore.has(ATTEMPT_KEY), false);
+});
+
+test('--otp-stdin：分块 CRLF 不等 EOF，失败只试一次、清理挑战并隐藏服务端回传内容', async () => {
+  for (const failure of ['retry', 'error', 'timeout']) {
+    const secretStore = createMemorySecretStore();
+    await secretStore.set(PW_KEY, 'pw-saved');
+    const { config, pool, api } = makePool({}, { secretStore });
+    const io = makeIo([], { end: false });
+    for (const part of ['00', '1234\r', '\n', '123456\n']) io.input.write(part);
+    let attempts = 0;
+    api.completeMfaLogin = async (_user, password, _state, code) => {
+      attempts++;
+      assert.equal(code, '001234');
+      if (failure === 'timeout') return new Promise(() => {});
+      throw Object.assign(new Error(`MFA 验证失败: ${password} ${code}`), {
+        status: failure === 'retry' ? 400 : 500, code: 'ETIMEDOUT',
+      });
+    };
+    await assert.rejects(authLogin({
+      config, pool, secretStore, ...io, otpStdin: true, force: true, stepTimeoutMs: 50,
+      probeBroker: async () => assert.fail('--force 不应探测 broker'),
+    }), e => {
+      assert.match(e.message, failure === 'timeout' ? /超时/ : /未重试/);
+      assert.doesNotMatch(e.message + io.stdout() + io.stderr(), /001234|pw-saved|123456/);
+      return true;
+    });
+    assert.equal(attempts, 1);
+    assert.equal(pool.challenges.size, 0);
+    assert.equal(await secretStore.has(SESS_KEY), false);
+  }
+});
+
+test('--otp-stdin：活跃 broker 无需碰凭据库或消费输入，过期 broker 不采信', async () => {
+  const secretStore = createMemorySecretStore();
+  const { config, pool } = makePool({}, { secretStore });
+  const io = makeIo(['001234'], { end: false });
+  const login = expiresAt => authLogin({
+    config, pool, secretStore, ...io, otpStdin: true,
+    probeBroker: async () => ({ expiresAt: new Date(expiresAt).toISOString() }),
+  });
+  const reads = [];
+  const has = secretStore.has.bind(secretStore);
+  secretStore.has = key => { reads.push(key.kind); return has(key); };
+  assert.equal((await login(Date.now() + 60_000)).source, 'broker');
+  assert.deepEqual(reads, []);
+  await assert.rejects(login(Date.now() - 1), /auth save/);
+  assert.equal(io.input.readableLength, 7);
+});

@@ -13,15 +13,18 @@ const NO_POPUP = (what) => async () => {
   throw new Error(`auth login 禁止触发 GUI 弹窗（${what}）`);
 };
 
+class LoginTimeout extends Error {
+  code = 'ETIMEDOUT';
+}
+
 function withTimeout(promise, ms, label) {
   const p = Promise.resolve(promise);
   p.catch(() => {}); // 超时后若原异步操作晚些时候拒绝，避免触发未捕获异常
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      reject(Object.assign(new Error(`${label}超时（${Math.max(1, Math.round(ms / 1000))}s）`), { code: 'ETIMEDOUT' }));
+      reject(new LoginTimeout(`${label}超时（${Math.max(1, Math.round(ms / 1000))}s）`));
     }, ms);
-    if (typeof timer.unref === 'function') timer.unref();
   });
   return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
@@ -31,6 +34,46 @@ function formatExpiry(expiresAt) {
   const iso = d.toISOString();
   const local = d.toLocaleString('zh-CN', { hour12: false });
   return `${local} (${iso})`;
+}
+
+// 只在确认需要 MFA 后读取。管道在此之前保持暂停，首行换行即提交，无需等写端关闭。
+function readOtpLine(input, signal, timeoutMs) {
+  if (input.isTTY || typeof input.setRawMode === 'function') {
+    throw new Error('--otp-stdin 需要管道输入，拒绝从终端读取');
+  }
+  return new Promise((resolve, reject) => {
+    let line = '';
+    const timer = setTimeout(() => finish('等待管道动态码超时'), timeoutMs);
+    const abort = () => finish('已取消本次登录');
+    const fail = () => finish('无法读取管道动态码');
+    const end = () => finish(line ? null : '管道中缺少动态码');
+    const invalid = '管道动态码格式无效，需要 6 位数字';
+    function finish(error) {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      input.off('data', data).off('end', end).off('close', fail).off('error', fail);
+      input.pause();
+      // Windows 管道 pause 后仍可能保持事件循环存活，不能等上游关闭写端。
+      if (input === process.stdin) input.unref?.();
+      if (error || !/^[0-9]{6}$/.test(line)) reject(new Error(error || invalid));
+      else resolve(line);
+    }
+    function data(chunk) {
+      for (const ch of chunk.toString('utf8')) {
+        if (ch === '\n') {
+          if (line.endsWith('\r')) line = line.slice(0, -1);
+          return end();
+        }
+        line += ch;
+        if (!/^(?:[0-9]{0,6}|[0-9]{6}\r)$/.test(line)) return finish(invalid);
+      }
+    }
+    if (signal.aborted) return abort();
+    if (input.readableEnded || input.destroyed) return end();
+    signal.addEventListener('abort', abort, { once: true });
+    input.once('end', end).once('close', fail).once('error', fail).on('data', data);
+    input.resume();
+  });
 }
 
 function createPrompter(input, output, { onInterrupt } = {}) {
@@ -282,6 +325,8 @@ async function defaultProbeBroker({ config, timeoutMs = 5_000 }) {
     return null;
   }
   if (hello?.authIdentity !== authIdentityOf(config) || !(hello.activeSessions > 0)) return null;
+  if (hello.sessionExpiresAt) return { expiresAt: hello.sessionExpiresAt };
+  // 旧版 broker 需要再请求一次 list 才能获取有效期。
   try {
     const listed = await request('list', {}, { expectedBuildId: hello.buildId, timeoutMs });
     return listed?.activeSessions?.[0] ?? null;
@@ -325,6 +370,7 @@ function missingPasswordError(user, host, blocked) {
  *   output?: NodeJS.WritableStream,
  *   errOutput?: NodeJS.WritableStream,
  *   force?: boolean,
+ *   otpStdin?: boolean,
  *   stepTimeoutMs?: number,
  *   cancelTimeoutMs?: number,
  *   signal?: AbortSignal,
@@ -341,6 +387,7 @@ export async function authLogin({
   output = process.stdout,
   errOutput = process.stderr,
   force = false,
+  otpStdin = false,
   stepTimeoutMs = STEP_TIMEOUT_MS,
   cancelTimeoutMs = CANCEL_TIMEOUT_MS,
   signal,
@@ -373,15 +420,44 @@ export async function authLogin({
     notify: async () => {},
   });
 
-  const isTtyOutput = Boolean(output?.isTTY);
+  const isTtyOutput = !otpStdin && Boolean(output?.isTTY);
   let checkedPersisted = false;
+
+  async function checkBroker() {
+    const brokerSession = await probeBroker({ config, timeoutMs: Math.min(stepTimeoutMs, 5_000) });
+    if (Date.parse(brokerSession?.expiresAt) > now()) {
+      const rem = brokerSession.remainingMinutes ?? Math.max(0, Math.round((Date.parse(brokerSession.expiresAt) - now()) / 60_000));
+      writeAlreadyAuthenticated(output, {
+        user: config.user,
+        host,
+        sourceLabel: '运行中的 broker',
+        expiresAt: brokerSession.expiresAt,
+        remainingMinutes: rem,
+      });
+      return {
+        status: 'already_authenticated',
+        source: 'broker',
+        user: config.user,
+        host,
+        sessionExpiresAt: brokerSession.expiresAt,
+        remainingMinutes: rem,
+      };
+    }
+  }
 
   try {
     if (!force) {
       if (isTtyOutput) output.write('正在检查登录态并连接 JumpServer...\n');
+      // 管道模式优先复用活跃 broker，省去本地解密和密码状态查询。
+      if (otpStdin) {
+        const hit = await checkBroker();
+        if (hit) return hit;
+      }
       if (secretStore?.available && config.auth?.persistSession) {
         checkedPersisted = true;
-        if (typeof sessionPool.ensureSessionLoaded === 'function') {
+        if (otpStdin) {
+          await withTimeout(sessionPool.restoreSession(), stepTimeoutMs, '读取系统凭据库登录态');
+        } else if (typeof sessionPool.ensureSessionLoaded === 'function') {
           await withTimeout(sessionPool.ensureSessionLoaded(), stepTimeoutMs, '读取系统凭据库登录态');
         } else {
           await withTimeout(sessionPool.init(), stepTimeoutMs, '读取系统凭据库登录态');
@@ -409,24 +485,9 @@ export async function authLogin({
         }
       }
 
-      const brokerSession = await probeBroker({ config, timeoutMs: Math.min(stepTimeoutMs, 5_000) });
-      if (brokerSession?.expiresAt) {
-        const rem = brokerSession.remainingMinutes ?? Math.max(0, Math.round((Date.parse(brokerSession.expiresAt) - now()) / 60_000));
-        writeAlreadyAuthenticated(output, {
-          user: config.user,
-          host,
-          sourceLabel: '运行中的 broker',
-          expiresAt: brokerSession.expiresAt,
-          remainingMinutes: rem,
-        });
-        return {
-          status: 'already_authenticated',
-          source: 'broker',
-          user: config.user,
-          host,
-          sessionExpiresAt: brokerSession.expiresAt,
-          remainingMinutes: rem,
-        };
+      if (!otpStdin) {
+        const hit = await checkBroker();
+        if (hit) return hit;
       }
     }
 
@@ -442,17 +503,27 @@ export async function authLogin({
 
     if (isTtyOutput && force) output.write('正在连接 JumpServer 并发起 MFA 验证...\n');
 
-    const hasPw = await withTimeout(secretStore.has(pwKey), stepTimeoutMs, '检查系统凭据库密码');
-    if (!hasPw) throw missingPasswordError(config.user, host, false);
-
-    const blocked = await withTimeout(secretStore.has(attemptKey), stepTimeoutMs, '检查托管密码防重放锁');
-    if (blocked) throw missingPasswordError(config.user, host, true);
-
-    const ch = await withTimeout(
-      sessionPool.beginOtpChallenge({ source: 'cli' }, { force, skipRestore: checkedPersisted }),
-      stepTimeoutMs,
-      '发起 OTP 挑战',
+    const [hasPw, blocked] = await withTimeout(
+      Promise.all([secretStore.has(pwKey), secretStore.has(attemptKey)]),
+      stepTimeoutMs, '检查系统凭据库密码及防重放锁',
     );
+    if (!hasPw || blocked) throw missingPasswordError(config.user, host, hasPw && blocked);
+
+    const pipedCode = otpStdin ? await readOtpLine(input, cancelAc.signal, stepTimeoutMs) : null;
+    const starting = sessionPool.beginOtpChallenge(
+      { source: 'cli' }, { force, skipRestore: checkedPersisted || otpStdin },
+    );
+    let ch;
+    try {
+      ch = await withTimeout(starting, stepTimeoutMs, '发起 OTP 挑战');
+    } catch (e) {
+      // 注入的共享池可能在超时后才创建挑战。
+      starting.then(late => {
+        if (late?.challengeId) return sessionPool.cancelOtpChallenge(late.challengeId);
+      }).catch(() => {});
+      if (!otpStdin || e instanceof LoginTimeout) throw e;
+      throw new Error('发起 OTP 挑战失败，请检查网络及已保存密码，必要时重新执行 auth save');
+    }
     if (ch?.alreadyAuthenticated) {
       const iso = new Date(ch.sessionExpiresAt).toISOString();
       const rem = Math.max(0, Math.round((ch.sessionExpiresAt - now()) / 60_000));
@@ -479,14 +550,14 @@ export async function authLogin({
       throw new Error('发起 OTP 挑战失败：未收到预期的动态码挑战响应');
     }
 
-    output.write([
+    if (!otpStdin) output.write([
       `已发起 OTP 挑战（${ch.challengeId}）`,
       `用户：${ch.user}（${ch.host}）`,
       `挑战有效期：${ch.expiresInSec} 秒 · 剩余可尝试次数：${ch.remainingAttempts}`,
       '',
     ].join('\n'));
 
-    const prompter = createPrompter(input, output, { onInterrupt: triggerCancel });
+    const prompter = otpStdin ? null : createPrompter(input, output, { onInterrupt: triggerCancel });
     let challengeActive = true;
     const cancelActive = async () => {
       if (!challengeActive) return;
@@ -510,45 +581,48 @@ export async function authLogin({
           await cancelActive();
           throw new Error('动态码挑战已过期，请重新执行：node src/cli.js auth login');
         }
-        const askAc = new AbortController();
-        let timedOutWaiting = false;
-        const onCancelAsk = () => askAc.abort(cancelAc.signal.reason);
-        if (cancelAc.signal.aborted) onCancelAsk();
-        else cancelAc.signal.addEventListener('abort', onCancelAsk, { once: true });
-        const expiryTimer = setTimeout(() => {
-          timedOutWaiting = true;
-          askAc.abort(Object.assign(new Error('动态码挑战已过期'), { code: 'timeout' }));
-        }, remainingMs);
-        if (typeof expiryTimer.unref === 'function') expiryTimer.unref();
-        let raw;
-        try {
-          raw = await prompter.ask('请输入 6 位 MFA 动态码（直接回车取消）: ', { signal: askAc.signal });
-        } catch (e) {
-          if (cancelAc.signal.aborted) {
+        let code = pipedCode;
+        if (!otpStdin) {
+          const askAc = new AbortController();
+          let timedOutWaiting = false;
+          const onCancelAsk = () => askAc.abort(cancelAc.signal.reason);
+          if (cancelAc.signal.aborted) onCancelAsk();
+          else cancelAc.signal.addEventListener('abort', onCancelAsk, { once: true });
+          const expiryTimer = setTimeout(() => {
+            timedOutWaiting = true;
+            askAc.abort(Object.assign(new Error('动态码挑战已过期'), { code: 'timeout' }));
+          }, remainingMs);
+          if (typeof expiryTimer.unref === 'function') expiryTimer.unref();
+          let raw;
+          try {
+            raw = await prompter.ask('请输入 6 位 MFA 动态码（直接回车取消）: ', { signal: askAc.signal });
+          } catch (e) {
+            if (cancelAc.signal.aborted) {
+              await cancelActive();
+              output.write('已取消本次登录\n');
+              return { status: 'cancelled', challengeId: ch.challengeId };
+            }
+            if (timedOutWaiting || e?.name === 'AbortError' || e?.code === 'ABORT_ERR') {
+              await cancelActive();
+              throw new Error('等待输入动态码超时（挑战已过期），已取消本次登录');
+            }
+            throw e;
+          } finally {
+            clearTimeout(expiryTimer);
+            cancelAc.signal.removeEventListener('abort', onCancelAsk);
+          }
+
+          if (cancelAc.signal.aborted || raw === null || raw.trim() === '') {
             await cancelActive();
             output.write('已取消本次登录\n');
             return { status: 'cancelled', challengeId: ch.challengeId };
           }
-          if (timedOutWaiting || e?.name === 'AbortError' || e?.code === 'ABORT_ERR') {
-            await cancelActive();
-            throw new Error('等待输入动态码超时（挑战已过期），已取消本次登录');
+
+          code = raw.trim();
+          if (!OTP_CODE_RE.test(code)) {
+            errOutput.write('动态码格式无效，请输入 6-8 位纯数字（直接回车取消）。\n');
+            continue;
           }
-          throw e;
-        } finally {
-          clearTimeout(expiryTimer);
-          cancelAc.signal.removeEventListener('abort', onCancelAsk);
-        }
-
-        if (cancelAc.signal.aborted || raw === null || raw.trim() === '') {
-          await cancelActive();
-          output.write('已取消本次登录\n');
-          return { status: 'cancelled', challengeId: ch.challengeId };
-        }
-
-        const code = raw.trim();
-        if (!OTP_CODE_RE.test(code)) {
-          errOutput.write('动态码格式无效，请输入 6-8 位纯数字（直接回车取消）。\n');
-          continue;
         }
 
         const submitAc = new AbortController();
@@ -584,7 +658,8 @@ export async function authLogin({
             output.write('已取消本次登录\n');
             return { status: 'cancelled', challengeId: ch.challengeId };
           }
-          challengeActive = sessionPool.challenges.has(ch.challengeId);
+          if (otpStdin && !(e instanceof LoginTimeout)) throw new Error('MFA 验证或会话保存失败，未重试');
+          challengeActive = sessionPool.challenges?.has(ch.challengeId) ?? true;
           throw e;
         } finally {
           cancelAc.signal.removeEventListener('abort', onCancelSubmit);
@@ -623,6 +698,7 @@ export async function authLogin({
           };
         }
 
+        if (otpStdin) throw new Error('MFA 验证失败，未重试');
         if (res?.retryable) {
           errOutput.write(`${res.message || '动态码不正确，请重试。'}\n`);
           continue;
@@ -632,7 +708,7 @@ export async function authLogin({
         throw new Error(res?.message || 'MFA 验证失败，已达重试上限');
       }
     } finally {
-      prompter.close();
+      prompter?.close();
       if (challengeActive) await cancelActive();
     }
   } finally {

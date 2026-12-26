@@ -3,7 +3,7 @@
 //  - 可选将登录态加密保存到系统凭据库，跨 broker 重启或资产配置变更免重登；
 //  - 每条命令：用登录态申请一次性连接令牌（不再要 MFA），用令牌连 KoKo 执行，结束即断开。
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { Client } from 'ssh2';
+import { createRequire } from 'node:module';
 import { JumpServerApi } from './jumpserver.js';
 import { UNCERTAIN_EXEC_MSG } from './ipc.js';
 import { askOtp, askPassword, composeDescription, notifyUser, showError } from './prompt.js';
@@ -336,7 +336,11 @@ export class SessionPool {
   constructor(config, deps = {}) {
     this.config = config;
     this.api = deps.api ?? new JumpServerApi({ baseUrl: config.jumpserver.baseUrl });
-    this.clientFactory = deps.clientFactory ?? (() => new Client());
+    // 登录和复用登录态都不需要加载 SSH 客户端。
+    this.clientFactory = deps.clientFactory ?? (() => {
+      const { Client } = createRequire(import.meta.url)('ssh2');
+      return new Client();
+    });
     this.passwordPrompt = deps.passwordPrompt ?? askPassword;
     this.otpPrompt = deps.otpPrompt ?? askOtp;
     this.showError = deps.showError ?? showError;
@@ -951,9 +955,9 @@ export class SessionPool {
   async beginOtpChallenge(context = null, { force = false, skipRestore = false } = {}) {
     const epoch = this.logoutEpoch;
     const alreadyInitialized = this.#initSettled;
-    if (this.secretStore?.available) {
+    if (this.secretStore?.available && !skipRestore) {
       if (force) await this.syncAuthStatus();
-      else if (!skipRestore || !alreadyInitialized) await this.init();
+      else await this.init();
     }
     this.#assertEpoch(epoch);
     if (!force && !skipRestore && alreadyInitialized && !this.hasValidSession()) {

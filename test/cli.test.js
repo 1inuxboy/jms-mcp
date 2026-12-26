@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { authIdentityOf, normalizeConfig } from '../src/config.js';
+import { JmsService } from '../src/service.js';
+import { SessionPool } from '../src/session.js';
 import { endpoint, lineReader } from '../src/ipc.js';
 import { acquireSessionFenceState, createMacKeychainStore, createWindowsDpapiStore, revokePersistedSession, secretSlot } from '../src/secret-store.js';
 
@@ -190,7 +192,8 @@ function setup(t, { platform = process.platform } = {}) {
     };
     syncBuiltinESMExports();
   `);
-  const run = (...args) => exec(process.execPath, ['--import', 'data:text/javascript,' + guard, cli, ...args], {
+  const mockFetch = new URL('./fixtures/cli-fetch.js', import.meta.url).href;
+  const run = (...args) => exec(process.execPath, ['--import', 'data:text/javascript,' + guard, '--import', mockFetch, cli, ...args], {
     env, timeout: 5000, windowsHide: true,
   });
   const dpapiStore = () => createWindowsDpapiStore({ dir, exec: mockDpapiExec });
@@ -292,6 +295,9 @@ test('CLI help 与 auth login 参数校验（无需配置文件）', async (t) =
   assert.match(help.stdout, /auth login \[--force\]/);
   const loginHelp = await run('auth', 'login', '--help');
   assert.match(loginHelp.stdout, /--force/);
+  assert.match(loginHelp.stdout, /--otp-stdin/);
+  await assert.rejects(run('auth', 'login', '--otp-stdin=fixture-secret'),
+    e => e.code === 1 && !e.stderr.includes('fixture-secret'));
   await assert.rejects(run('auth', 'login', '--unknown-flag'), { code: 1, stderr: /未知选项/ });
 });
 
@@ -330,6 +336,18 @@ test('CLI auth login：运行中的 mock broker 已有有效登录态时直接�
   assert.match(res.stdout, /运行中的 broker/);
   assert.match(res.stdout, new RegExp(expiresAt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.deepEqual(messages.map((m) => m.op), ['hello', 'list']);
+});
+
+test('CLI --otp-stdin：新版 broker 一次 hello 命中，不读 stdin 或再次查询 list', async (t) => {
+  const { dir, path, run } = setup(t);
+  writeFileSync(path, JSON.stringify(RAW));
+  const sessionExpiresAt = new Date(Date.now() + 3600_000).toISOString();
+  const messages = await serve(t, dir, () => ({
+    ok: true, result: { authIdentity, activeSessions: 1, sessionExpiresAt },
+  }));
+  const res = await run('auth', 'login', '--otp-stdin');
+  assert.match(res.stdout, /运行中的 broker/);
+  assert.deepEqual(messages.map(m => m.op), ['hello']);
 });
 
 test('CLI auth login：win32 与 darwin 模拟下已有有效持久化登录态时直接短路退出 0（纯 mock 隔离）', async (t) => {
@@ -394,5 +412,44 @@ test('CLI auth login：win32 与 darwin 模拟下已有有效持久化登录态�
     const statusLegacy = JSON.parse((await run('auth', 'status')).stdout);
     assert.equal(statusLegacy.savedSession, null);
     await assert.rejects(run('auth', 'login'), { code: 1, stderr: /未找到.*auth save/ });
+  }
+});
+
+test('CLI --otp-stdin：提前写入、单次提交、MCP 恢复及开管道直接退出', async (t) => {
+  const { path, run, dpapiStore } = setup(t, { platform: 'win32' });
+  writeFileSync(path, JSON.stringify(RAW));
+  const store = dpapiStore();
+  const key = { baseUrl: config.jumpserver.baseUrl, user: config.user };
+  const login = (line, ...flags) => {
+    const proc = run('auth', 'login', '--otp-stdin', ...flags);
+    if (line !== undefined) proc.child.stdin.end(line);
+    return proc;
+  };
+  const secrets = /fixture-only|fixture-token|001234|009999|MOCK_DPAPI|TU9DS19EUEFQS/;
+  const fails = (pattern) => e => e.code === 1 && pattern.test(e.stderr) && !secrets.test(e.stdout + e.stderr);
+
+  await assert.rejects(login(), fails(/auth save/));
+  await store.set({ ...key, kind: 'password' }, 'fixture-only');
+  await assert.rejects(login(''), fails(/缺少动态码/));
+  await assert.rejects(login('0012345\n'), fails(/格式无效/));
+  await assert.rejects(login('009999\n001234\n'), fails(/MFA 验证失败/));
+  assert.equal(await store.has({ ...key, kind: 'session' }), false);
+
+  const cold = await login('001234\r\n');
+  assert.match(cold.stdout, /登录成功/);
+  const pool = new SessionPool(config, { secretStore: store, log: () => {} });
+  t.after(() => pool.closeAll('清理', { clearPersisted: false }));
+  await pool.init();
+  assert.equal(new JmsService(config, pool).list().activeSessions.length, 1);
+  const warm = await login(); // 不提供输入也不关闭写端
+  assert.match(warm.stdout, /无需重新登录/);
+  const open = login(undefined, '--force');
+  open.child.stdin.write('001234\n');
+  assert.match((await open).stdout, /登录成功/);
+  const forced = await login('001234', '-f');
+  assert.match(forced.stdout, /登录成功/);
+  for (const { stdout, stderr } of [cold, warm, forced]) {
+    assert.doesNotMatch(stdout + stderr, secrets);
+    assert.doesNotMatch(stdout + stderr, /请输入|挑战（/);
   }
 });

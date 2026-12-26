@@ -103,6 +103,7 @@ export async function startBroker(opts = {}) {
             pid: process.pid,
             buildId: id,
             activeSessions: service.pool.sessions.size,
+            sessionExpiresAt: service.pool.status()[0]?.expiresAt,
             authIdentity,
             persistSession,
             otpChannel,
