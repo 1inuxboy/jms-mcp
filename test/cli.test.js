@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,7 +82,7 @@ function createMockSecurityExec(keychainFile) {
   };
 }
 
-function setup(t, { platform = process.platform } = {}) {
+function setup(t, { platform = process.platform, transport } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'jc-'));
   const home = join(dir, 'home');
   mkdirSync(home, { recursive: true });
@@ -192,7 +193,7 @@ function setup(t, { platform = process.platform } = {}) {
     };
     syncBuiltinESMExports();
   `);
-  const mockFetch = new URL('./fixtures/cli-fetch.js', import.meta.url).href;
+  const mockFetch = transport ?? new URL('./fixtures/cli-fetch.js', import.meta.url).href;
   const run = (...args) => exec(process.execPath, ['--import', 'data:text/javascript,' + guard, '--import', mockFetch, cli, ...args], {
     env, timeout: 5000, windowsHide: true,
   });
@@ -488,9 +489,75 @@ test('CLI --otp：保留前导零，复用时跳过提交，强制登录错码�
   const warm = await login('--otp', '009999');
   assert.match(warm.stdout, /无需重新登录/);
   await assert.rejects(login('--otp', '009999', '--force'), e =>
-    e.code === 1 && /MFA 验证失败，未重试/.test(e.stderr) && !secret.test(e.stdout + e.stderr));
+    e.code === 1 && /MFA 验证失败.*HTTP 400.*未重试/.test(e.stderr) && !secret.test(e.stdout + e.stderr));
   assert.ok(await store.get(session) === original);
   const forced = await login('-f', '--otp', '001234');
   assert.match(forced.stdout, /登录成功/);
   for (const { stdout, stderr } of [cold, warm, forced]) assert.doesNotMatch(stdout + stderr, secret);
+});
+
+test('CLI 单次 MFA：真实 HTTP 拒绝后不等响应体或 stdin 关闭，网络异常与错码分开报告', async (t) => {
+  let scenario;
+  let requests;
+  let rejectedAt;
+  const server = createHttpServer((req, res) => {
+    requests.push(req.url);
+    req.resume();
+    if (req.url.endsWith('/auth/')) return res.end('{"code":"mfa_required"}');
+    if (scenario === 'timeout') return;
+    if (scenario === 'disconnect') return req.socket.destroy();
+    if (scenario === 'malformed') return res.end('not json');
+    if (scenario === 'explicit') return res.end('{"code":"mfa_failed","msg":"009999"}');
+    rejectedAt = performance.now();
+    res.writeHead(scenario, { 'content-type': 'application/json' });
+    res.write('{"code":"mfa_failed","msg":"fixture-only 009999"}');
+    // 故意不结束分块响应。旧版 res.json() 会在此处等满请求超时。
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+
+  const transport = 'data:text/javascript,' + encodeURIComponent(`
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (url, opts) => {
+      if (!url.startsWith('https://cli.example.test/')) throw new Error('unexpected host');
+      return realFetch('http://127.0.0.1:${server.address().port}' + new URL(url).pathname, opts);
+    };
+    const timeout = AbortSignal.timeout;
+    AbortSignal.timeout = ms => timeout(ms === 20000 ? 2100 : ms);
+  `);
+  const { path, run, dpapiStore } = setup(t, { platform: 'win32', transport });
+  writeFileSync(path, JSON.stringify(RAW));
+  const store = dpapiStore();
+  const key = { baseUrl: config.jumpserver.baseUrl, user: config.user };
+  await store.set({ ...key, kind: 'password' }, 'fixture-only');
+
+  for (const [mode, expected] of [
+    [403, /拒绝动态码验证请求.*HTTP 403/], [400, /拒绝动态码验证请求.*HTTP 400/],
+    [502, /服务响应异常.*HTTP 502/], [429, /请求受限/],
+    ['explicit', /动态码验证被拒绝/], ['disconnect', /网络连接失败/],
+    ['malformed', /响应格式异常/], ['timeout', /正在等待 MFA.*\n.*请求超时/],
+  ]) {
+    scenario = mode;
+    requests = [];
+    rejectedAt = null;
+    const proc = run('auth', 'login', '--otp', '009999'); // stdin 始终打开
+    let errorAt;
+    proc.child.stderr.on('data', chunk => {
+      if (String(chunk).includes('[jms-mcp]')) errorAt = performance.now();
+    });
+    await assert.rejects(proc, e => {
+      assert.equal(e.code, 1);
+      assert.match(e.stderr, expected);
+      assert.doesNotMatch(e.stdout + e.stderr, /009999|fixture-only|请输入/);
+      return true;
+    });
+    if (rejectedAt !== null) {
+      assert.ok(errorAt - rejectedAt < 1000, '收到拒绝后应立即报错');
+      assert.ok(performance.now() - errorAt < 1000, '报错后应及时退出');
+    }
+    assert.deepEqual(requests, ['/api/v1/authentication/auth/', '/api/v1/authentication/mfa/challenge/']);
+    assert.equal(await store.has({ ...key, kind: 'password-attempt' }), false);
+    assert.equal(await store.has({ ...key, kind: 'session' }), false);
+  }
 });

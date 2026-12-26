@@ -216,5 +216,6 @@ async function run() {
 
 run().catch((e) => {
   process.stderr.write(`[jms-mcp] ${e.message}\n`);
-  process.exit(1);
+  if (cmd === 'auth' && sub === 'login') process.exitCode = 1;
+  else process.exit(1);
 });

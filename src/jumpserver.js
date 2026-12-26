@@ -44,24 +44,35 @@ function respCode(d) {
 }
 
 export class JumpServerApi {
-  /** @param {{baseUrl: string, fetchImpl?: typeof fetch}} opts */
-  constructor({ baseUrl, fetchImpl = globalThis.fetch }) {
+  /** @param {{baseUrl: string, fetchImpl?: typeof fetch, singleAttempt?: boolean, signal?: AbortSignal}} opts */
+  constructor({ baseUrl, fetchImpl = globalThis.fetch, singleAttempt = false, signal }) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.fetch = fetchImpl;
+    this.singleAttempt = singleAttempt;
+    this.signal = signal;
   }
 
-  async #req(method, path, { body, token, jar } = {}) {
+  async #req(method, path, { body, token, jar, mfa = false } = {}) {
     const headers = { 'content-type': 'application/json', accept: 'application/json' };
     if (jar?.size) headers.cookie = [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
     if (jar?.has('csrftoken')) headers['x-csrftoken'] = jar.get('csrftoken');
     if (token) headers.authorization = `Bearer ${token}`;
+    const timeout = AbortSignal.timeout(API_TIMEOUT_MS);
+    const signal = this.signal && AbortSignal.any ? AbortSignal.any([this.signal, timeout]) : timeout;
     let res;
     try {
       res = await this.fetch(this.baseUrl + path, {
-        method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(API_TIMEOUT_MS),
+        method, headers, body: body ? JSON.stringify(body) : undefined, signal,
+        ...(this.singleAttempt ? { redirect: 'manual' } : {}),
       });
     } catch (e) {
+      if (this.singleAttempt && timeout.aborted) throw new JmsApiError('JumpServer 请求超时', { code: 'timeout' });
       throw new JmsApiError(`无法连接 JumpServer ${this.baseUrl}: ${e.cause?.code ?? e.message}`, { code: 'network' });
+    }
+    // 单次提交无需服务端的重试详情。收到失败状态即取消响应体，不等待分块结束。
+    if (this.singleAttempt && mfa && (res.status < 200 || res.status >= 300)) {
+      res.body?.cancel().catch(() => {});
+      throw new JmsApiError('MFA 请求未成功', { code: 'mfa_http', status: res.status });
     }
     if (jar) {
       for (const c of res.headers.getSetCookie?.() ?? []) {
@@ -71,7 +82,14 @@ export class JumpServerApi {
       }
     }
     let data = null;
-    try { data = await res.json(); } catch { /* 非 JSON 响应 */ }
+    try {
+      data = await res.json();
+    } catch {
+      if (this.singleAttempt && timeout.aborted) throw new JmsApiError('JumpServer 响应超时', { code: 'timeout' });
+      if (this.singleAttempt && res.status !== 204) {
+        throw new JmsApiError('JumpServer 响应异常', { code: 'bad_response' });
+      }
+    }
     return { status: res.status, data };
   }
 
@@ -109,7 +127,10 @@ export class JumpServerApi {
    * 登录第 2 阶段：在既有 MFA 会话上提交 OTP 动态码，通过后再次认证换取 Bearer 令牌。
    */
   async completeMfaLogin(username, password, { jar, challengeUrl }, code) {
-    const ch = await this.#req('POST', challengeUrl ?? MFA_CHALLENGE_PATH, { body: { type: 'otp', code }, jar });
+    const ch = await this.#req('POST', challengeUrl ?? MFA_CHALLENGE_PATH, { body: { type: 'otp', code }, jar, mfa: true });
+    if (this.singleAttempt && respCode(ch.data) === 'mfa_failed') {
+      throw new JmsApiError('MFA 动态码验证被拒绝', { code: 'mfa_failed' });
+    }
     if (ch.status < 200 || ch.status >= 300) {
       const msg = serverMessage(ch);
       throw new JmsApiError(`MFA 验证失败: ${msg}`, { code: respCode(ch.data) ?? 'mfa_failed', status: ch.status });

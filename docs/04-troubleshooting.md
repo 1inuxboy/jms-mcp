@@ -7,6 +7,12 @@ tail -n 30 ~/.jms-mcp/broker.log
 node src/cli.js status
 ```
 
+## 单次登录等待或被拒绝
+
+`auth login --otp` 和 `--otp-stdin` 在单个阶段等待超过 1.5 秒时向标准错误显示进度。收到 MFA 验证请求的 HTTP 拒绝后会直接停止，不等待错误响应体结束，也不自动重试。HTTP 403 只能说明请求被拒绝，不能单凭状态码确认动态码填错。网络超时、限流及保存失败请按提示分别处理。
+
+如果看到错误但没有提示符，在下一次正常登录命令后追加 Git Bash 的 `; echo "exit=$?"` 或 PowerShell 的 `; Write-Output "exit=$LASTEXITCODE"`。出现退出码说明 shell 已恢复。无需故意输错或重复试码，反馈时仅提供阶段、HTTP 状态、等待时间和退出码，切勿附带命令行或动态码。
+
 ## 常见问题
 
 | 现象 | 可能原因 | 处理 |

@@ -3,6 +3,7 @@
 import { StringDecoder } from 'node:string_decoder';
 import { authIdentityOf } from './config.js';
 import { request } from './ipc.js';
+import { JumpServerApi, JmsApiError } from './jumpserver.js';
 import { SessionPool } from './session.js';
 
 export const STEP_TIMEOUT_MS = 25_000;
@@ -15,6 +16,28 @@ const NO_POPUP = (what) => async () => {
 
 class LoginTimeout extends Error {
   code = 'ETIMEDOUT';
+}
+
+// 只使用本地固定文案，服务端响应可能包含提交值。
+function singleAttemptError(error, starting = false) {
+  if (error instanceof LoginTimeout) return error;
+  if (error instanceof JmsApiError) {
+    const { code, status } = error;
+    if (code === 'timeout') return new Error('JumpServer 请求超时，未重试');
+    if (code === 'network') return new Error('JumpServer 网络连接失败，未重试');
+    if (code === 'bad_response') return new Error('JumpServer 响应格式异常，未重试');
+    if (!starting && code === 'mfa_http') {
+      if (status === 429) return new Error('MFA 请求受限（HTTP 429），未重试');
+      if ([400, 401, 403, 422].includes(status)) {
+        return new Error(`MFA 验证失败，服务端拒绝动态码验证请求（HTTP ${status}），未重试`);
+      }
+      return new Error(`MFA 服务响应异常（HTTP ${status}），未重试`);
+    }
+    if (!starting && code === 'mfa_failed') return new Error('MFA 动态码验证被拒绝，未重试');
+  }
+  if (error.code === 'ELOCKTIMEOUT') return new Error('等待凭据库锁超时，未重试');
+  if (starting) return new Error('发起 OTP 挑战失败，请检查网络及已保存密码，必要时重新执行 auth save');
+  return new Error('未能完成登录或保存会话，未重试');
 }
 
 function withTimeout(promise, ms, label) {
@@ -411,8 +434,11 @@ export async function authLogin({
     else signal.addEventListener('abort', triggerCancel, { once: true });
   }
 
+  const singleAttempt = otpStdin || otp !== undefined;
   const sessionPool = pool ?? new SessionPool(config, {
-    ...(api ? { api } : {}),
+    api: api ?? (singleAttempt ? new JumpServerApi({
+      baseUrl: config.jumpserver.baseUrl, singleAttempt, signal: cancelAc.signal,
+    }) : undefined),
     secretStore,
     now,
     log: () => {},
@@ -422,11 +448,18 @@ export async function authLogin({
     notify: async () => {},
   });
 
-  const singleAttempt = otpStdin || otp !== undefined;
+  let progressTimer;
+  function stage(label) {
+    if (!singleAttempt) return;
+    clearTimeout(progressTimer);
+    progressTimer = setTimeout(() => errOutput.write(`正在${label}，请稍候…\n`), 1500);
+    progressTimer.unref();
+  }
   const isTtyOutput = !singleAttempt && Boolean(output?.isTTY);
   let checkedPersisted = false;
 
   async function checkBroker() {
+    stage('检查本机 broker');
     const brokerSession = await probeBroker({ config, timeoutMs: Math.min(stepTimeoutMs, 5_000) });
     if (Date.parse(brokerSession?.expiresAt) > now()) {
       const rem = brokerSession.remainingMinutes ?? Math.max(0, Math.round((Date.parse(brokerSession.expiresAt) - now()) / 60_000));
@@ -457,6 +490,7 @@ export async function authLogin({
         if (hit) return hit;
       }
       if (secretStore?.available && config.auth?.persistSession) {
+        stage('读取已保存会话');
         checkedPersisted = true;
         if (singleAttempt) {
           await withTimeout(sessionPool.restoreSession(), stepTimeoutMs, '读取系统凭据库登录态');
@@ -506,13 +540,16 @@ export async function authLogin({
 
     if (isTtyOutput && force) output.write('正在连接 JumpServer 并发起 MFA 验证...\n');
 
+    stage('检查凭据库和防重放锁');
     const [hasPw, blocked] = await withTimeout(
       Promise.all([secretStore.has(pwKey), secretStore.has(attemptKey)]),
       stepTimeoutMs, '检查系统凭据库密码及防重放锁',
     );
     if (!hasPw || blocked) throw missingPasswordError(config.user, host, hasPw && blocked);
 
+    if (otpStdin) stage('等待管道输入');
     const suppliedCode = otpStdin ? await readOtpLine(input, cancelAc.signal, stepTimeoutMs) : otp;
+    stage('读取托管密码并发起 MFA 挑战');
     const starting = sessionPool.beginOtpChallenge(
       { source: 'cli' }, { force, skipRestore: checkedPersisted || singleAttempt },
     );
@@ -524,8 +561,7 @@ export async function authLogin({
       starting.then(late => {
         if (late?.challengeId) return sessionPool.cancelOtpChallenge(late.challengeId);
       }).catch(() => {});
-      if (!singleAttempt || e instanceof LoginTimeout) throw e;
-      throw new Error('发起 OTP 挑战失败，请检查网络及已保存密码，必要时重新执行 auth save');
+      throw singleAttempt ? singleAttemptError(e, true) : e;
     }
     if (ch?.alreadyAuthenticated) {
       const iso = new Date(ch.sessionExpiresAt).toISOString();
@@ -637,6 +673,7 @@ export async function authLogin({
         let completed = false;
         let commitSnapshot = null;
         if (isTtyOutput) output.write('正在验证动态码并保存登录态...\n');
+        stage('等待 MFA 验证及登录态保存');
         const submitPromise = sessionPool.completeOtpChallenge({
           challengeId: ch.challengeId,
           code,
@@ -661,7 +698,7 @@ export async function authLogin({
             output.write('已取消本次登录\n');
             return { status: 'cancelled', challengeId: ch.challengeId };
           }
-          if (singleAttempt && !(e instanceof LoginTimeout)) throw new Error('MFA 验证或会话保存失败，未重试');
+          if (singleAttempt) throw singleAttemptError(e);
           challengeActive = sessionPool.challenges?.has(ch.challengeId) ?? true;
           throw e;
         } finally {
@@ -715,6 +752,8 @@ export async function authLogin({
       if (challengeActive) await cancelActive();
     }
   } finally {
+    clearTimeout(progressTimer);
+    if (singleAttempt) cancelAc.abort();
     process.off('SIGINT', onProcessSigint);
     signal?.removeEventListener('abort', triggerCancel);
     if (!pool) sessionPool.closeAll('cli-exit', { clearPersisted: false });
