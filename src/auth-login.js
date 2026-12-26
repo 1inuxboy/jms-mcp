@@ -371,6 +371,7 @@ function missingPasswordError(user, host, blocked) {
  *   errOutput?: NodeJS.WritableStream,
  *   force?: boolean,
  *   otpStdin?: boolean,
+ *   otp?: string,
  *   stepTimeoutMs?: number,
  *   cancelTimeoutMs?: number,
  *   signal?: AbortSignal,
@@ -388,6 +389,7 @@ export async function authLogin({
   errOutput = process.stderr,
   force = false,
   otpStdin = false,
+  otp,
   stepTimeoutMs = STEP_TIMEOUT_MS,
   cancelTimeoutMs = CANCEL_TIMEOUT_MS,
   signal,
@@ -420,7 +422,8 @@ export async function authLogin({
     notify: async () => {},
   });
 
-  const isTtyOutput = !otpStdin && Boolean(output?.isTTY);
+  const singleAttempt = otpStdin || otp !== undefined;
+  const isTtyOutput = !singleAttempt && Boolean(output?.isTTY);
   let checkedPersisted = false;
 
   async function checkBroker() {
@@ -448,14 +451,14 @@ export async function authLogin({
   try {
     if (!force) {
       if (isTtyOutput) output.write('正在检查登录态并连接 JumpServer...\n');
-      // 管道模式优先复用活跃 broker，省去本地解密和密码状态查询。
-      if (otpStdin) {
+      // 单次登录优先复用活跃 broker，省去本地解密和密码状态查询。
+      if (singleAttempt) {
         const hit = await checkBroker();
         if (hit) return hit;
       }
       if (secretStore?.available && config.auth?.persistSession) {
         checkedPersisted = true;
-        if (otpStdin) {
+        if (singleAttempt) {
           await withTimeout(sessionPool.restoreSession(), stepTimeoutMs, '读取系统凭据库登录态');
         } else if (typeof sessionPool.ensureSessionLoaded === 'function') {
           await withTimeout(sessionPool.ensureSessionLoaded(), stepTimeoutMs, '读取系统凭据库登录态');
@@ -485,7 +488,7 @@ export async function authLogin({
         }
       }
 
-      if (!otpStdin) {
+      if (!singleAttempt) {
         const hit = await checkBroker();
         if (hit) return hit;
       }
@@ -509,9 +512,9 @@ export async function authLogin({
     );
     if (!hasPw || blocked) throw missingPasswordError(config.user, host, hasPw && blocked);
 
-    const pipedCode = otpStdin ? await readOtpLine(input, cancelAc.signal, stepTimeoutMs) : null;
+    const suppliedCode = otpStdin ? await readOtpLine(input, cancelAc.signal, stepTimeoutMs) : otp;
     const starting = sessionPool.beginOtpChallenge(
-      { source: 'cli' }, { force, skipRestore: checkedPersisted || otpStdin },
+      { source: 'cli' }, { force, skipRestore: checkedPersisted || singleAttempt },
     );
     let ch;
     try {
@@ -521,7 +524,7 @@ export async function authLogin({
       starting.then(late => {
         if (late?.challengeId) return sessionPool.cancelOtpChallenge(late.challengeId);
       }).catch(() => {});
-      if (!otpStdin || e instanceof LoginTimeout) throw e;
+      if (!singleAttempt || e instanceof LoginTimeout) throw e;
       throw new Error('发起 OTP 挑战失败，请检查网络及已保存密码，必要时重新执行 auth save');
     }
     if (ch?.alreadyAuthenticated) {
@@ -550,14 +553,14 @@ export async function authLogin({
       throw new Error('发起 OTP 挑战失败：未收到预期的动态码挑战响应');
     }
 
-    if (!otpStdin) output.write([
+    if (!singleAttempt) output.write([
       `已发起 OTP 挑战（${ch.challengeId}）`,
       `用户：${ch.user}（${ch.host}）`,
       `挑战有效期：${ch.expiresInSec} 秒 · 剩余可尝试次数：${ch.remainingAttempts}`,
       '',
     ].join('\n'));
 
-    const prompter = otpStdin ? null : createPrompter(input, output, { onInterrupt: triggerCancel });
+    const prompter = singleAttempt ? null : createPrompter(input, output, { onInterrupt: triggerCancel });
     let challengeActive = true;
     const cancelActive = async () => {
       if (!challengeActive) return;
@@ -581,8 +584,8 @@ export async function authLogin({
           await cancelActive();
           throw new Error('动态码挑战已过期，请重新执行：node src/cli.js auth login');
         }
-        let code = pipedCode;
-        if (!otpStdin) {
+        let code = suppliedCode;
+        if (!singleAttempt) {
           const askAc = new AbortController();
           let timedOutWaiting = false;
           const onCancelAsk = () => askAc.abort(cancelAc.signal.reason);
@@ -658,7 +661,7 @@ export async function authLogin({
             output.write('已取消本次登录\n');
             return { status: 'cancelled', challengeId: ch.challengeId };
           }
-          if (otpStdin && !(e instanceof LoginTimeout)) throw new Error('MFA 验证或会话保存失败，未重试');
+          if (singleAttempt && !(e instanceof LoginTimeout)) throw new Error('MFA 验证或会话保存失败，未重试');
           challengeActive = sessionPool.challenges?.has(ch.challengeId) ?? true;
           throw e;
         } finally {
@@ -698,7 +701,7 @@ export async function authLogin({
           };
         }
 
-        if (otpStdin) throw new Error('MFA 验证失败，未重试');
+        if (singleAttempt) throw new Error('MFA 验证失败，未重试');
         if (res?.retryable) {
           errOutput.write(`${res.message || '动态码不正确，请重试。'}\n`);
           continue;

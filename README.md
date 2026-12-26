@@ -62,7 +62,7 @@ jms-mcp/
 
 ## 常用命令
 
-用 `auth login --otp-stdin` 从管道一次提交六位动态码，不回显、不重试。见[Git Bash 与 PowerShell 一行示例及安全前提](docs/01-quickstart.md#管道登录)。
+可用 [`auth login --otp 012345`](docs/01-quickstart.md#直接传入动态码) 直接传入当次六位数字（示例为虚构值），命令历史、进程参数和系统审计可能暴露动态码。也可用 `auth login --otp-stdin` 从管道一次提交六位动态码，不回显、不重试。见[Git Bash 与 PowerShell 一行示例及安全前提](docs/01-quickstart.md#管道登录)。
 
 安装后可通过 `node src/cli.js`（或通过 `package.json` 的 `bin` 注册的 `jms-mcp` 命令）管理认证与后台 broker：
 

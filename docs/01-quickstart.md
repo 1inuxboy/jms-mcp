@@ -106,6 +106,16 @@ tool_timeout_sec = 1500
 3. 返回的 `stdout` 是目标主机名，`sessionExpiresAt` 约在 24 小时之后，说明登录成功。
 4. 再换一个资产或账号执行命令，**不应再弹窗**。
 
+## 直接传入动态码
+
+Git Bash 和 PowerShell 均可使用以下命令。`012345` 是虚构示例，使用时替换为自己的当次六位数字，保留前导零。预览版把 `jms-mcp` 换成 `jms-mcp-preview`。
+
+```text
+jms-mcp auth login --otp 012345
+```
+
+**命令历史、进程参数和系统审计可能暴露动态码。** 仅在接受该风险时使用。下方的凭据库和会话前提同样适用。有效会话直接复用，追加 `--force` 可强制重登。仅尝试一次，不弹窗、不追问，不能与 `--otp-stdin` 混用。
+
 ## 管道登录
 
 在仓库目录运行，使用与 MCP 相同的系统用户、配置及运行目录。冷登录需启用 `auth.mode="keychain-totp"` 和 `auth.persistSession=true`，并已通过 `node src/cli.js auth save` 保存密码。首次保存会弹窗，以下登录命令不调用弹窗或交互提示。

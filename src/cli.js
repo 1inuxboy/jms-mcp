@@ -4,7 +4,7 @@
 //   jms-mcp broker               运行常驻 broker（一般由 MCP 自动拉起，无需手动执行）
 //   jms-mcp status               查看 broker 与当前已授权连接
 //   jms-mcp stop                 断开全部连接并停止 broker（同时清除持久化登录态）
-//   jms-mcp auth login [--force] [--otp-stdin] 纯命令行输入 6 位 MFA 动态码完成登录并持久化（不触发弹窗）
+//   jms-mcp auth login [--force] [--otp <六位数字> | --otp-stdin] 纯命令行输入 6 位 MFA 动态码完成登录并持久化（不触发弹窗）
 //   jms-mcp auth save            弹窗输入 JumpServer 登录密码并加密保存到本机系统凭据库（之后仅需输 TOTP）
 //   jms-mcp auth status          查看认证模式与系统凭据库状态（不输出任何机密）
 //   jms-mcp auth clear           清除系统凭据库中的保存密码与登录态，并注销当前 broker 登录态
@@ -18,7 +18,7 @@ const USAGE = [
   '  jms-mcp broker               运行常驻 broker',
   '  jms-mcp status               查看 broker 与当前已授权连接',
   '  jms-mcp stop                 断开全部连接并停止 broker（同时清除持久化登录态）',
-  '  jms-mcp auth login [--force] [--otp-stdin] 纯命令行输入 6 位 MFA 动态码登录并持久化（不触发弹窗）',
+  '  jms-mcp auth login [--force] [--otp <六位数字> | --otp-stdin] 纯命令行输入 6 位 MFA 动态码登录并持久化（不触发弹窗）',
   '  jms-mcp auth save            弹窗保存 JumpServer 登录密码到系统凭据库',
   '  jms-mcp auth status          查看认证模式与系统凭据库状态',
   '  jms-mcp auth clear           清除系统凭据库中的保存密码与登录态，并注销 broker',
@@ -26,11 +26,13 @@ const USAGE = [
 ].join('\n');
 
 const AUTH_LOGIN_USAGE = [
-  '用法: jms-mcp auth login [--force] [--otp-stdin]',
+  '用法: jms-mcp auth login [--force] [--otp <六位数字> | --otp-stdin]',
   '',
   '选项:',
+  '  --otp <码>    直接提交 6 位 ASCII 数字，保留前导零，不回显、不重试',
+  '                注意：命令历史、进程参数和系统审计可能暴露动态码。',
   '  --otp-stdin   仅从管道读取一行 6 位数字（保留前导零），不回显、不弹窗、不重试',
-  '                需已执行 auth save；有效会话跳过读取。禁止把动态码放在参数中。',
+  '                两种方式均使用已保存密码，有效会话跳过认证。',
   '  --force, -f   忽略当前未过期的登录态，强制重新发起 MFA 动态码验证',
   '  --help, -h    显示本帮助信息',
   '',
@@ -43,16 +45,30 @@ async function runAuth(action, args = []) {
   }
   let force = false;
   let otpStdin = false;
+  let otp;
   if (action === 'login') {
-    for (const arg of args) {
-      if (arg === '--force' || arg === '-f') force = true;
-      else if (arg === '--otp-stdin') otpStdin = true;
-      else if (arg === '--help' || arg === '-h') {
-        process.stdout.write(AUTH_LOGIN_USAGE);
-        return;
+    let help = false;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === '--force' || arg === '-f') {
+        if (force) throw new Error('--force 不可重复');
+        force = true;
+      } else if (arg === '--otp' || arg === '--otp-stdin') {
+        if (otpStdin || otp !== undefined) throw new Error('--otp 与 --otp-stdin 不可重复或同时使用');
+        if (arg === '--otp-stdin') otpStdin = true;
+        else {
+          otp = args[++i];
+          if (!/^[0-9]{6}$/.test(otp)) throw new Error('--otp 需要 6 位 ASCII 数字');
+        }
+      } else if (arg === '--help' || arg === '-h') {
+        help = true;
       } else {
-        throw new Error(`未知选项，用法: jms-mcp auth login [--force] [--otp-stdin]`);
+        throw new Error('未知选项，请执行 auth login --help 查看用法');
       }
+    }
+    if (help) {
+      process.stdout.write(AUTH_LOGIN_USAGE);
+      return;
     }
   } else if (!['save', 'status', 'clear'].includes(action)) {
     throw new Error(`未知 auth 子命令 ${action ?? '(空)'}，可用: login、save、status、clear`);
@@ -146,8 +162,8 @@ async function runAuth(action, args = []) {
 
   if (action === 'login') {
     const { authLogin } = await import('./auth-login.js');
-    const result = await authLogin({ config, secretStore: store, force, otpStdin });
-    if (otpStdin && result.status === 'cancelled') process.exitCode = 1;
+    const result = await authLogin({ config, secretStore: store, force, otpStdin, otp });
+    if ((otpStdin || otp !== undefined) && result.status === 'cancelled') process.exitCode = 1;
     return;
   }
 }

@@ -5,6 +5,7 @@ globalThis.fetch = async (url, { body }) => {
   const { password, code } = JSON.parse(body);
   const reply = (status, data) => ({ status, headers: {}, json: async () => data });
   step++;
+  if (step > 2 && code !== undefined) process.exit(77); // 重复试码必须让子进程测试失败
   if (step === 2) {
     if (code !== '001234') return reply(400, { msg: 'fixture-only ' + code });
     return reply(200, {});

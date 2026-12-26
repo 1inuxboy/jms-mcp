@@ -296,6 +296,8 @@ test('CLI help 与 auth login 参数校验（无需配置文件）', async (t) =
   const loginHelp = await run('auth', 'login', '--help');
   assert.match(loginHelp.stdout, /--force/);
   assert.match(loginHelp.stdout, /--otp-stdin/);
+  assert.match(loginHelp.stdout, /--otp <码>/);
+  assert.match(loginHelp.stdout, /命令历史.*系统审计/);
   await assert.rejects(run('auth', 'login', '--otp-stdin=fixture-secret'),
     e => e.code === 1 && !e.stderr.includes('fixture-secret'));
   await assert.rejects(run('auth', 'login', '--unknown-flag'), { code: 1, stderr: /未知选项/ });
@@ -452,4 +454,43 @@ test('CLI --otp-stdin：提前写入、单次提交、MCP 恢复及开管道直�
     assert.doesNotMatch(stdout + stderr, secrets);
     assert.doesNotMatch(stdout + stderr, /请输入|挑战（/);
   }
+});
+
+test('CLI --otp：在读取配置前拒绝缺值、格式错误、重复和互斥选项，不复述输入', async (t) => {
+  const { run } = setup(t);
+  for (const args of [
+    ['--otp'], ['--otp', '--force'], ['--otp', ''], ['--otp', '12345'], ['--otp', '0012345'],
+    ['--otp', '１２３４５６'], ['--otp', ' 001234'], ['--otp', '00123x'], ['--otp=001234'],
+    ['--otp', '001234', '--otp', '009999'], ['--otp-stdin', '--otp-stdin'],
+    ['--otp', '001234', '--otp-stdin'], ['--otp-stdin', '--otp', '001234'],
+    ['--otp', '001234', '--force', '-f'], ['--otp', '001234', '009999'],
+  ]) {
+    await assert.rejects(run('auth', 'login', ...args), e =>
+      e.code === 1 && !e.stdout && /需要 6 位|不可重复|未知选项/.test(e.stderr)
+      && !/00123|12345|１２３４|009999/.test(e.stderr));
+  }
+});
+
+test('CLI --otp：保留前导零，复用时跳过提交，强制登录错码只试一次且保留原会话', async (t) => {
+  const { path, run, dpapiStore } = setup(t, { platform: 'win32' });
+  writeFileSync(path, JSON.stringify(RAW));
+  const key = { baseUrl: config.jumpserver.baseUrl, user: config.user };
+  const store = dpapiStore();
+  const login = (...args) => run('auth', 'login', ...args);
+  const secret = /001234|009999|fixture-only|fixture-token|请输入|挑战（/;
+  await assert.rejects(login('--otp', '001234'), { code: 1, stderr: /auth save/ });
+  await store.set({ ...key, kind: 'password' }, 'fixture-only');
+  const cold = await login('--otp', '001234');
+  assert.match(cold.stdout, /登录成功/);
+  const session = { ...key, kind: 'session' };
+  const original = await store.get(session);
+  assert.ok(original);
+  const warm = await login('--otp', '009999');
+  assert.match(warm.stdout, /无需重新登录/);
+  await assert.rejects(login('--otp', '009999', '--force'), e =>
+    e.code === 1 && /MFA 验证失败，未重试/.test(e.stderr) && !secret.test(e.stdout + e.stderr));
+  assert.ok(await store.get(session) === original);
+  const forced = await login('-f', '--otp', '001234');
+  assert.match(forced.stdout, /登录成功/);
+  for (const { stdout, stderr } of [cold, warm, forced]) assert.doesNotMatch(stdout + stderr, secret);
 });
